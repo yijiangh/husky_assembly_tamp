@@ -68,6 +68,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     SamplerConfig,
     WorkerTools,
     arm_branches,
+    compas_fab_check,
     expand_bar_pose,
     make_collision_fn,
     new_counters,
@@ -856,6 +857,27 @@ def test_numpy_forward_kinematics_matches_pybullet(smoke):
                                 ("right", scene.tool_link_right, slice(6, 12))):
             expected = np.asarray(tform_from_pose(scene.fk_link_pose(conf, link)))
             assert np.abs(tool0_world(tools.model, arm, conf[part]) - expected).max() < 1e-5
+
+
+@needs_scene
+def test_the_fast_check_gives_compas_fab_verdicts_and_places_the_world_again(smoke):
+    """The roadmap's check agrees with compas_fab on held postures and blends of them, some colliding, though each
+    compas_fab call in between places the world itself."""
+    scene, tools, entry = smoke
+    confs = _library_confs(entry)
+    rng = np.random.default_rng(0)
+    tests = list(confs) + [(1 - t) * confs[i] + t * confs[j]
+                           for (i, j), t in zip(rng.integers(0, len(confs), (80, 2)), rng.random(80))]
+    slow = compas_fab_check(scene.planner, scene.template_state.copy(), list(scene.problem.joint_names_12),
+                            {"verbose": False})
+    verdicts = []
+    for conf in tests:
+        expected = slow(conf)
+        assert scene.planner.placed_for is None
+        verdicts.append((tools.collides(conf), expected))
+        assert scene.planner.placed_for is not None
+    assert all(fast == expected for fast, expected in verdicts)
+    assert any(expected for _, expected in verdicts) and not all(expected for _, expected in verdicts)
 
 
 @needs_scene

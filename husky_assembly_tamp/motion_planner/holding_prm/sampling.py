@@ -34,8 +34,9 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from compas_fab.backends import CollisionCheckError
+from scaffolding_assembly_core.mirrors import compas_fab as core_compas_fab
+from scaffolding_assembly_core.mirrors.compas_fab import SearchCheck
 
-from husky_assembly_tamp.benchmark.scene import state_with_conf12
 from husky_assembly_tamp.keyframe.ssik_inprocess import solve
 from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     ARMS,
@@ -70,16 +71,7 @@ SAMPLING_MODES = ("anchor_box", "anchor_gauss", "anchor_line", "global_box", "pa
 
 
 def make_collision_fn(scene) -> Callable[[Sequence[float]], bool]:
-    """The production full-cell collision check, as ``conf12 -> True if colliding``.
-
-    This is the same check as ``api._build_cfab_collision_fn`` (the one the
-    planner and the benchmark use): copy the template state, write the twelve
-    joints into it, and let compas_fab check self-collision, tools, the
-    attached bar and the environment with the scene's allowed-collision lists.
-
-    ! It is written out here instead of calling ``SceneCtx.collision_fn()``
-    ! because that function imports ``dual_arm_task_space_rrt.core`` (for its
-    ! explain helper), and importing core empties the planner's log file.
+    """The production full-cell collision check, as ``conf12 -> True if colliding`` (:func:`fast_collision_fn`).
 
     Args:
         scene: a ``SceneCtx`` from ``benchmark.scene.open_scene``.
@@ -87,20 +79,84 @@ def make_collision_fn(scene) -> Callable[[Sequence[float]], bool]:
     Returns:
         Callable[[Sequence[float]], bool]: the check.
     """
-    planner = scene.planner
-    template = scene.template_state
-    joint_names_12 = scene.problem.joint_names_12
-    options = {"verbose": False}
+    return fast_collision_fn(scene.planner, scene.template_state, scene.problem.joint_names_12)
+
+
+class _PlacedWorld:
+    """What the core's ``SearchCheck`` reads from its mirror, taken from a compas_fab planner and a state."""
+
+    def __init__(self, planner, state):
+        self.client, self.state, self.cell, self.robot_id = planner.client, state, planner.client.robot_cell, "robot"
+
+    def tool_pairs(self) -> List[Tuple[str, str]]:
+        """The two grippers against each other, as the monitor checks them (read by newer cores' SearchCheck)."""
+        return core_compas_fab.tool_pairs(self.state.tool_states, self.client.tools_puids)
+
+
+def _watch_placement(planner) -> None:
+    """Make ``planner.placed_for`` forget which fast check placed the world, each time compas_fab places it."""
+    if hasattr(planner, "placed_for"):
+        return
+    place = planner.set_robot_cell_state
+
+    def set_robot_cell_state(state):
+        planner.placed_for = None
+        return place(state)
+
+    planner.set_robot_cell_state = set_robot_cell_state
+    planner.placed_for = None
+
+
+def fast_collision_fn(planner, state, joint_names_12: Sequence[str]) -> Callable[[Sequence[float]], bool]:
+    """compas_fab's ``check_collision`` of ``state`` at any twelve arm joints, ~17x faster (the core's ``SearchCheck``).
+
+    The pairs to check are found once; a call only moves the arms and what they carry, then asks PyBullet for each
+    pair. Same verdicts as compas_fab, plus the two grippers against each other, as the monitor checks.
+
+    - ! Two things standing still that touch are not reported (compas_fab reports them on every call).
+    - Whatever else places the world through the planner (another state's check, IK), the next call places this
+      state again first.
+    - A body carried on a tool, which ``SearchCheck`` would not move, keeps compas_fab's check.
+    - ! Make a new check after the planner loads another cell: this one refuses to run.
+
+    Args:
+        planner: a compas_fab ``PyBulletPlanner`` with the cell loaded.
+        state: the state to check (base pose, attachments, hidden flags, allowances); not changed.
+        joint_names_12 (Sequence[str]): the twelve arm joints, in the order of the values checked.
+
+    Returns:
+        Callable[[Sequence[float]], bool]: ``conf12 -> True if colliding``.
+    """
+    names = list(joint_names_12)
+    if any(body.attached_to_tool and not body.is_hidden for body in state.rigid_body_states.values()):
+        return compas_fab_check(planner, state.copy(), names, {"verbose": False})
+    _watch_placement(planner)
+    planner.set_robot_cell_state(state)
+    check = SearchCheck(_PlacedWorld(planner, state), names)
+    planner.placed_for = check
+    cell = planner.client.robot_cell
 
     def collides(conf12: Sequence[float]) -> bool:
-        """Return True when this configuration touches something it must not."""
-        state = state_with_conf12(template, conf12, joint_names_12)
+        if planner.client.robot_cell is not cell:
+            raise RuntimeError("The planner holds another cell since this collision check was made; make a new one.")
+        if planner.placed_for is not check:
+            planner.set_robot_cell_state(state)
+            planner.placed_for = check
+        return check(conf12) is not None
+
+    return collides
+
+
+def compas_fab_check(planner, state, names: List[str], options: Dict[str, Any]) -> Callable[[Sequence[float]], bool]:
+    """A check that writes the joints into its own ``state`` (no copy per call) and asks compas_fab."""
+    def collides(conf12: Sequence[float]) -> bool:
+        for name, value in zip(names, conf12):
+            state.robot_configuration[name] = float(value)
         try:
             planner.check_collision(state, options=options)
         except CollisionCheckError:
             return True
         return False
-
     return collides
 
 
@@ -111,9 +167,9 @@ def make_collision_fn(scene) -> Callable[[Sequence[float]], bool]:
 # bar (with its joint halves). None of those checks depends on where the robot
 # stands or on what has been built around it, so their verdicts stay valid in
 # any scene. What a new scene adds is everything that does NOT ride on the
-# robot: built bars and joints, a support robot. The functions below ask
-# compas_fab for one part or the other by editing a private copy of the cell
-# state (who is hidden, who may touch whom); the collision engine is untouched.
+# robot: built bars and joints, a support robot. The functions below check
+# one part or the other on a private copy of the cell state (who is hidden,
+# who may touch whom); the collision rules are compas_fab's.
 
 
 def is_carried(body_state) -> bool:
@@ -177,9 +233,10 @@ def make_collision_fns(planner, template_state,
                        joint_names_12: Sequence[str]) -> Dict[str, Callable[[Sequence[float]], bool]]:
     """Three collision checks on one scene: everything, the robot side only, the scene only.
 
-    All three go through ``planner.check_collision``. For any configuration,
-    ``full`` is true exactly when ``robot_side`` or ``scene_only`` is (a test
-    checks this on real scenes).
+    ``full`` and ``robot_side`` are :func:`fast_collision_fn`; ``scene_only``
+    asks compas_fab, which can skip the robot's self-check. For any
+    configuration, ``full`` is true exactly when ``robot_side`` or
+    ``scene_only`` is (a test checks this on real scenes).
 
     Args:
         planner: a compas_fab ``PyBulletPlanner`` with the cell loaded.
@@ -193,24 +250,12 @@ def make_collision_fns(planner, template_state,
     """
     names = list(joint_names_12)
     links = list(planner.client.robot_link_puids.keys())
-
-    def checker(state, options: Dict[str, Any]) -> Callable[[Sequence[float]], bool]:
-        """A check that writes the joints into its own state (no copy per call) and asks compas_fab."""
-        def collides(conf12: Sequence[float]) -> bool:
-            for name, value in zip(names, conf12):
-                state.robot_configuration[name] = float(value)
-            try:
-                planner.check_collision(state, options=options)
-            except CollisionCheckError:
-                return True
-            return False
-        return collides
-
     return {
-        "full": checker(template_state.copy(), {"verbose": False}),
-        "robot_side": checker(robot_side_state(template_state), {"verbose": False}),
+        "full": fast_collision_fn(planner, template_state, names),
+        "robot_side": fast_collision_fn(planner, robot_side_state(template_state), names),
         # The robot's self-check belongs to the robot side: skip it here.
-        "scene_only": checker(scene_only_state(template_state, links), {"verbose": False, "_skip_cc1": True}),
+        "scene_only": compas_fab_check(planner, scene_only_state(template_state, links), names,
+                                        {"verbose": False, "_skip_cc1": True}),
     }
 
 

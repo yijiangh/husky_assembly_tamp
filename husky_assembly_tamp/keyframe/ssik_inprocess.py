@@ -45,6 +45,8 @@ DEFAULT_ARTIFACT_SET = "calibrated"
 # * Lazy caches: the artifact modules, keyed by (set name, arm), and the "can
 # * we import ssik at all in this interpreter" probe result. None = not probed.
 _MODULES: Dict[Tuple[str, str], Any] = {}
+#: Each loaded module's joint axes as unit vectors, by ``id(module)``, for :func:`spatial_jacobian`.
+_UNIT_AXES: Dict[int, List[np.ndarray]] = {}
 _AVAILABLE: Optional[bool] = None
 
 
@@ -227,6 +229,92 @@ def solve(
         respect_limits=respect_limits,
     )
     return [(np.asarray(s.q, dtype=float), float(s.fk_residual)) for s in sols]
+
+
+def track(
+    arm: str,
+    target_in_base,
+    q_seed,
+    *,
+    tol: float = 1e-9,
+    max_iters: int = 6,
+    artifact_set: Optional[str] = None,
+) -> Tuple[Optional[np.ndarray], float]:
+    """Newton from ``q_seed`` to a target a small step from the seed's pose: the solution on the seed's branch, ~5x
+    faster than :func:`solve` (path following warm-starts here).
+
+    The Jacobian at the seed serves the first iterations (a step of a few mm closes in about two); a longer step gets
+    a fresh one every two iterations.
+
+    Args:
+        arm (str): "left" or "right".
+        target_in_base: 4x4 tool0 target in the arm's base-link frame, meters.
+        q_seed: 6 joint values the step starts from, kinematic order.
+        tol (float): the largest ``||fk(q) - target||`` (Frobenius) accepted.
+        max_iters (int): Newton steps before giving up.
+        artifact_set (Optional[str]): which solver set's geometry to use.
+
+    Returns:
+        Tuple[Optional[np.ndarray], float]: the joints (None when Newton does not close; then use :func:`solve`),
+        and the smallest singular value of the Jacobian at the seed: small near a straight elbow or wrist, where
+        another branch may lie close.
+    """
+    module = _get_module(arm, artifact_set)
+    target = np.asarray(target_in_base, dtype=float)
+    q = np.array(q_seed, dtype=float)
+    jacobian = spatial_jacobian(module, q)
+    sigma = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
+    for iteration in range(max_iters):
+        pose = module.fk(q)
+        if np.linalg.norm(pose - target) < tol:
+            return q, sigma
+        if iteration and iteration % 2 == 0:
+            jacobian = spatial_jacobian(module, q)
+        try:
+            q = q + np.linalg.solve(jacobian, _spatial_twist(pose, target))
+        except np.linalg.LinAlgError:
+            return None, sigma
+    return (q if np.linalg.norm(module.fk(q) - target) < tol else None), sigma
+
+
+def _spatial_twist(pose: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """The spatial twist (linear at the origin, then angular) taking ``pose`` to ``target``, as the solver's
+    Jacobian columns are written."""
+    turn = target[:3, :3] @ pose[:3, :3].T
+    angle = float(np.arccos(np.clip((np.trace(turn) - 1.0) / 2.0, -1.0, 1.0)))
+    scale = 0.5 if angle < 1e-8 else angle / (2.0 * np.sin(angle))
+    wx, wy, wz = (scale * (turn[2, 1] - turn[1, 2]), scale * (turn[0, 2] - turn[2, 0]),
+                  scale * (turn[1, 0] - turn[0, 1]))
+    px, py, pz = pose[:3, 3]
+    # * Cross products written out: numpy's np.cross costs ~20 us on 3-vectors, more than the rest of a step.
+    return np.array([target[0, 3] - px + py * wz - pz * wy, target[1, 3] - py + pz * wx - px * wz,
+                     target[2, 3] - pz + px * wy - py * wx, wx, wy, wz])
+
+
+def spatial_jacobian(module, q) -> np.ndarray:
+    """The solver module's ``_spatial_jacobian`` (columns ``(p_i x z_i, z_i)``), from its chain constants, ~3x faster.
+
+    Args:
+        module: an artifact solver module (:func:`_get_module`).
+        q: the arm's joint values, kinematic order.
+
+    Returns:
+        np.ndarray: 6 x n, the linear rows first.
+    """
+    axes = _UNIT_AXES.get(id(module))
+    if axes is None:
+        axes = _UNIT_AXES[id(module)] = [np.asarray(a, dtype=float) / np.linalg.norm(a) for a in module._JOINT_AXES]
+    jacobian = np.empty((6, len(axes)))
+    chain = np.eye(4)
+    turn = np.eye(4)
+    for i, axis in enumerate(axes):
+        before = chain @ module._JOINT_T_LEFTS[i]
+        zx, zy, zz = before[:3, :3] @ axis
+        px, py, pz = before[:3, 3]
+        jacobian[:, i] = (py * zz - pz * zy, pz * zx - px * zz, px * zy - py * zx, zx, zy, zz)
+        turn[:3, :3] = module._rotation_matrix(module._JOINT_AXES[i], float(q[i]))
+        chain = before @ turn @ module._JOINT_T_RIGHTS[i]
+    return jacobian
 
 
 def fk(arm: str, q, artifact_set: Optional[str] = None) -> np.ndarray:

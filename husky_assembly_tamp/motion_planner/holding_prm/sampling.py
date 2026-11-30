@@ -37,7 +37,7 @@ from compas_fab.backends import CollisionCheckError
 from scaffolding_assembly_core.mirrors import compas_fab as core_compas_fab
 from scaffolding_assembly_core.mirrors.compas_fab import SearchCheck
 
-from husky_assembly_tamp.keyframe.ssik_inprocess import solve
+from husky_assembly_tamp.keyframe.ssik_inprocess import solve, track
 from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     ARMS,
     OTHER_ARM,
@@ -63,6 +63,12 @@ HOLDING_CHECK_ROT_RAD = 1e-4
 # ! New modes go at the END: sample_chunk lists the active modes in this order,
 # ! and reordering would change which nodes an old seed produces.
 SAMPLING_MODES = ("anchor_box", "anchor_gauss", "anchor_line", "global_box", "path_tube")
+
+# * A step of a path trusts Newton from the step before (:func:`arm_branches_near`) only this far from a straight
+# * elbow or wrist, where two branches may lie close (smallest singular value of the arm's Jacobian; on 261120_ B20
+# * every tie had under 0.019), and only for joint moves up to WARM_STEP_RAD; else every branch is solved.
+WARM_SIGMA_MIN = 0.03
+WARM_STEP_RAD = 0.1
 
 
 # -----------------------------------------------------------------------------
@@ -473,6 +479,38 @@ def arm_branches(model: HoldingModel, arm: str, world_from_tool: np.ndarray,
         count(counters, "ik_reachable")
         count(counters, "ik_branches", len(branches))
     return branches
+
+
+def arm_branches_near(model: HoldingModel, arm: str, world_from_tool: np.ndarray, seed6: Sequence[float],
+                      counters: Dict[str, float]) -> List[np.ndarray]:
+    """:func:`arm_branches` for one step of a path, ~4x faster: Newton from the step before when that is safe.
+
+    Safe means away from a straight elbow or wrist (``WARM_SIGMA_MIN``), a joint move up to ``WARM_STEP_RAD`` and
+    inside the joint limits; then no other branch lies near, and the list is that one solution. Else every branch,
+    nearest first, without ssik's rescue.
+
+    Args:
+        model (HoldingModel): the holding model (arm bases, limits).
+        arm (str): "left" or "right".
+        world_from_tool (np.ndarray): the 4x4 world pose ``tool0`` must reach, a small step from the seed's.
+        seed6 (Sequence[float]): the arm's joints at the step before.
+        counters (Dict[str, float]): tally; ``ik_warm`` counts the steps Newton solved.
+
+    Returns:
+        List[np.ndarray]: the solutions, nearest the seed first; empty when the pose is out of reach.
+    """
+    start = perf_counter()
+    seed = np.asarray(seed6, dtype=float)
+    limits = model.limits[arm]
+    q, sigma = track(arm, invert_transform(model.world_from_base[arm]) @ world_from_tool, seed)
+    if (q is not None and sigma >= WARM_SIGMA_MIN and np.max(np.abs(q - seed)) <= WARM_STEP_RAD
+            and np.all(q >= limits[:, 0]) and np.all(q <= limits[:, 1])):
+        for key in ("ik_calls", "ik_warm", "ik_reachable", "ik_branches"):
+            count(counters, key)
+        count(counters, "seconds_ik", perf_counter() - start)
+        return [q]
+    count(counters, "seconds_ik", perf_counter() - start)
+    return arm_branches(model, arm, world_from_tool, seed, allow_rescue=False, counters=counters)
 
 
 def check_holding(model: HoldingModel, conf12: np.ndarray, where: str) -> None:

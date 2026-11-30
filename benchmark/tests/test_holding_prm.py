@@ -28,6 +28,7 @@ from pybullet_planning import tform_from_pose
 
 from husky_assembly_tamp.benchmark.asset_versions import stamp_module_imports, stamp_page_assets
 from husky_assembly_tamp.benchmark.scene import load_trimmed_problem, open_scene
+from husky_assembly_tamp.keyframe.ssik_inprocess import _get_module, spatial_jacobian
 from husky_assembly_tamp.benchmark.saved_carry import carry_from_plan, carry_path, read_carry, write_carry
 from husky_assembly_tamp.motion_planner.api import plan_constrained_dual_arm
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
@@ -68,6 +69,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     SamplerConfig,
     WorkerTools,
     arm_branches,
+    arm_branches_near,
     compas_fab_check,
     expand_bar_pose,
     make_collision_fn,
@@ -412,6 +414,33 @@ def test_tracker_reports_a_collision(synthetic):
     always = WorkerTools(model, lambda conf: True)
     record = track_edge(always, qa, qb, TrackSettings(), counters={})
     assert not record["free"] and record["reason"] == "collision" and record["confs"] == []
+
+
+def test_the_fast_jacobian_is_the_solvers():
+    rng = np.random.default_rng(0)
+    for arm in ("left", "right"):
+        module = _get_module(arm)
+        for q in rng.uniform(-3.0, 3.0, (20, 6)):
+            assert np.abs(spatial_jacobian(module, q) - module._spatial_jacobian(q)).max() < 1e-12
+
+
+def test_a_warm_step_is_the_nearest_branch_and_a_straight_elbow_solves_every_branch(synthetic):
+    model = synthetic[0]
+    seed = np.array([0.3, -1.2, 1.5, -1.8, -1.57, 0.2])
+    target = tool0_world(model, "left", seed + 0.004)
+    counters = {}
+    warm = arm_branches_near(model, "left", target, seed, counters)
+    full = arm_branches(model, "left", target, seed, allow_rescue=False, counters={})
+    assert len(warm) == 1 and counters["ik_warm"] == 1
+    assert np.abs(warm[0] - full[0]).max() < 1e-8
+    # * A straight elbow: two branches meet, so the warm start must leave the choice to the full solve.
+    straight = seed.copy()
+    straight[2] = 0.0
+    target = tool0_world(model, "left", straight + 0.004)
+    counters = {}
+    near = arm_branches_near(model, "left", target, straight, counters)
+    assert "ik_warm" not in counters
+    assert len(near) == len(arm_branches(model, "left", target, straight, allow_rescue=False, counters={}))
 
 
 def test_tube_draws_stay_near_the_path(synthetic):

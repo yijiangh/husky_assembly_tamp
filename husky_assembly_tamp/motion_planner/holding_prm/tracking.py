@@ -62,7 +62,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     tool_target_from_bar,
 )
 from husky_assembly_tamp.motion_planner.holding_prm.roadmap import bisection_order
-from husky_assembly_tamp.motion_planner.holding_prm.sampling import WorkerTools, arm_branches, check_holding, count
+from husky_assembly_tamp.motion_planner.holding_prm.sampling import WorkerTools, arm_branches_near, check_holding, count
 from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE
 
 
@@ -210,8 +210,7 @@ def fine_walk(model: HoldingModel, from_pose: np.ndarray, to_pose: np.ndarray, f
         conf = np.empty(12)
         for arm in ARMS:
             part = ARM_SLICE[arm]
-            branches = arm_branches(model, arm, tool_target_from_bar(model, arm, pose), current[part],
-                                    allow_rescue=False, counters=counters)
+            branches = arm_branches_near(model, arm, tool_target_from_bar(model, arm, pose), current[part], counters)
             if not branches:
                 return None, "ik_failure"
             conf[part] = branches[0]
@@ -259,8 +258,7 @@ def fine_segment(tools: WorkerTools, conf_a: np.ndarray, conf_b: np.ndarray, pos
         conf = np.empty(12)
         for arm in ARMS:
             part = ARM_SLICE[arm]
-            branches = arm_branches(model, arm, tool_target_from_bar(model, arm, pose), current[part],
-                                    allow_rescue=False, counters=counters)
+            branches = arm_branches_near(model, arm, tool_target_from_bar(model, arm, pose), current[part], counters)
             if not branches:
                 return {"free": False, "reason": "ik_failure", "confs": []}
             conf[part] = branches[0]
@@ -325,8 +323,7 @@ def walk_to_pose(tools: WorkerTools, from_conf: Sequence[float], to_pose: np.nda
         conf = np.empty(12)
         for arm in ARMS:
             part = ARM_SLICE[arm]
-            branches = arm_branches(model, arm, tool_target_from_bar(model, arm, pose), current[part],
-                                    allow_rescue=False, counters=counters)
+            branches = arm_branches_near(model, arm, tool_target_from_bar(model, arm, pose), current[part], counters)
             if not branches:
                 result["reason"] = "ik_failure"
                 break
@@ -406,9 +403,8 @@ def track_edge(tools: WorkerTools, qa: np.ndarray, qb: np.ndarray, settings: Tra
         conf = np.empty(12)
         for arm in ARMS:
             part = ARM_SLICE[arm]
-            # Every branch, moved onto the previous waypoint's 2*pi turn, nearest first.
-            branches = arm_branches(model, arm, tool_target_from_bar(model, arm, pose), previous[part],
-                                    allow_rescue=False, counters=counters)
+            # The branches near the previous waypoint (its 2*pi turn), nearest first; one when no other is near.
+            branches = arm_branches_near(model, arm, tool_target_from_bar(model, arm, pose), previous[part], counters)
             if not branches:
                 reason = "ik_failure"
                 break

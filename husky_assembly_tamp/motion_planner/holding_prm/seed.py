@@ -21,7 +21,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     pose_gap,
     tool_target_from_bar,
 )
-from husky_assembly_tamp.motion_planner.holding_prm.sampling import arm_branches
+from husky_assembly_tamp.motion_planner.holding_prm.sampling import arm_branches_near
 from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE
 
 # * The bar is back on its planned world path after this fraction of the carry (by bar travel): the base's offset is
@@ -69,8 +69,8 @@ def adapt_seed(model: HoldingModel, seed: Sequence[np.ndarray], live_from_planne
         row = np.empty(12)
         for arm in ARMS:
             part = ARM_SLICE[arm]
-            branches = arm_branches(model, arm, tool_target_from_bar(model, arm, world_from_bar), rows[index][part],
-                                    allow_rescue=False, counters={})
+            target = tool_target_from_bar(model, arm, world_from_bar)
+            branches = arm_branches_near(model, arm, target, rows[index][part], {})
             if not branches:
                 return None, f"row {index} of {len(rows)}: out of the {arm} arm's reach at this base"
             row[part] = branches[0]

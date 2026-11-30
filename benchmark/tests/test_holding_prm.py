@@ -20,6 +20,7 @@ from json import loads
 from types import SimpleNamespace
 
 import numpy as np
+import pybullet
 import pytest
 from compas.datastructures import Mesh
 from compas.geometry import Box, Frame
@@ -27,9 +28,9 @@ from compas_fab.robots import RigidBody, RigidBodyState, RobotCellState, ToolSta
 from pybullet_planning import tform_from_pose
 
 from husky_assembly_tamp.benchmark.asset_versions import stamp_module_imports, stamp_page_assets
+from husky_assembly_tamp.benchmark.saved_carry import carry_from_plan, carry_path, read_carry, write_carry
 from husky_assembly_tamp.benchmark.scene import load_trimmed_problem, open_scene
 from husky_assembly_tamp.keyframe.ssik_inprocess import _get_module, spatial_jacobian
-from husky_assembly_tamp.benchmark.saved_carry import carry_from_plan, carry_path, read_carry, write_carry
 from husky_assembly_tamp.motion_planner.api import plan_constrained_dual_arm
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.dense_check import dense_check
@@ -66,6 +67,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.roadmap import (
     evaluate_edge,
 )
 from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
+    WARM_SIGMA_MIN,
     SamplerConfig,
     WorkerTools,
     arm_branches,
@@ -76,6 +78,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     new_counters,
     robot_side_signature,
     sample_chunk,
+    tool_pairs,
 )
 from husky_assembly_tamp.motion_planner.holding_prm.scenes import (
     export_scene_glb,
@@ -433,14 +436,52 @@ def test_a_warm_step_is_the_nearest_branch_and_a_straight_elbow_solves_every_bra
     full = arm_branches(model, "left", target, seed, allow_rescue=False, counters={})
     assert len(warm) == 1 and counters["ik_warm"] == 1
     assert np.abs(warm[0] - full[0]).max() < 1e-8
-    # * A straight elbow: two branches meet, so the warm start must leave the choice to the full solve.
+    # * A straight elbow: two branches lie within the gate, and every one must come back for the tie to be seen.
     straight = seed.copy()
     straight[2] = 0.0
     target = tool0_world(model, "left", straight + 0.004)
+    full = arm_branches(model, "left", target, straight, allow_rescue=False, counters={})
+    assert sum(np.max(np.abs(q - straight)) <= STEP_MAX_RAD for q in full) > 1
     counters = {}
     near = arm_branches_near(model, "left", target, straight, counters)
-    assert "ik_warm" not in counters
-    assert len(near) == len(arm_branches(model, "left", target, straight, allow_rescue=False, counters={}))
+    assert "ik_warm" not in counters and len(near) == len(full)
+
+
+def test_a_step_ending_at_a_straight_wrist_solves_every_branch(synthetic):
+    """The seed is far enough from the straight wrist to pass; where the step ends is not, so the full solve decides."""
+    model = synthetic[0]
+    seed = np.array([0.3, -1.2, 1.5, -1.8, 0.1, 0.2])
+    assert np.linalg.svd(spatial_jacobian(_get_module("left"), seed), compute_uv=False)[-1] >= WARM_SIGMA_MIN
+    end = seed.copy()
+    end[4] = 0.01
+    counters = {}
+    near = arm_branches_near(model, "left", tool0_world(model, "left", end), seed, counters)
+    assert "ik_warm" not in counters and np.abs(near[0] - end).max() < 1e-6
+
+
+def test_the_grippers_are_checked_against_the_tools_compas_fab_skips():
+    """Two boxes in their own PyBullet world: a gripper and a standing tool (another robot) that touch."""
+    client = pybullet.connect(pybullet.DIRECT)
+    try:
+        def box(x: float) -> int:
+            shape = pybullet.createCollisionShape(pybullet.GEOM_BOX, halfExtents=[0.1] * 3, physicsClientId=client)
+            return pybullet.createMultiBody(0, shape, basePosition=[x, 0, 0], physicsClientId=client)
+
+        bodies = {"gripper": box(0.0), "other_gripper": box(5.0), "robot": box(0.15)}
+        tools = {"gripper": SimpleNamespace(attached_to_group="left", is_hidden=False),
+                 "other_gripper": SimpleNamespace(attached_to_group="right", is_hidden=False),
+                 "robot": SimpleNamespace(attached_to_group=None, is_hidden=False)}
+        state = SimpleNamespace(tool_states=tools, robot_configuration={})
+        assert tool_pairs(state, list(bodies)) == [("gripper", "other_gripper"), ("gripper", "robot"),
+                                                   ("other_gripper", "robot")]
+        assert tool_pairs(state, list(bodies), standing_only=True) == [("gripper", "robot"), ("other_gripper", "robot")]
+        planner = SimpleNamespace(client=SimpleNamespace(tools_puids=bodies, client_id=client),
+                                  check_collision=lambda state, options: None)
+        assert compas_fab_check(planner, state, ["j"], {}, standing_only=True)([0.0])
+        pybullet.resetBasePositionAndOrientation(bodies["robot"], [1.0, 0, 0], [0, 0, 0, 1], physicsClientId=client)
+        assert not compas_fab_check(planner, state, ["j"], {}, standing_only=True)([0.0])
+    finally:
+        pybullet.disconnect(client)
 
 
 def test_tube_draws_stay_near_the_path(synthetic):
@@ -898,7 +939,7 @@ def test_the_fast_check_gives_compas_fab_verdicts_and_places_the_world_again(smo
     tests = list(confs) + [(1 - t) * confs[i] + t * confs[j]
                            for (i, j), t in zip(rng.integers(0, len(confs), (80, 2)), rng.random(80))]
     slow = compas_fab_check(scene.planner, scene.template_state.copy(), list(scene.problem.joint_names_12),
-                            {"verbose": False})
+                            {"verbose": False}, standing_only=False)
     verdicts = []
     for conf in tests:
         expected = slow(conf)

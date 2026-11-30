@@ -45,8 +45,8 @@ DEFAULT_ARTIFACT_SET = "calibrated"
 # * Lazy caches: the artifact modules, keyed by (set name, arm), and the "can
 # * we import ssik at all in this interpreter" probe result. None = not probed.
 _MODULES: Dict[Tuple[str, str], Any] = {}
-#: Each loaded module's joint axes as unit vectors, by ``id(module)``, for :func:`spatial_jacobian`.
-_UNIT_AXES: Dict[int, List[np.ndarray]] = {}
+#: Each loaded module's joint axes as unit vectors, for :func:`spatial_jacobian`.
+_UNIT_AXES: Dict[Any, List[np.ndarray]] = {}
 _AVAILABLE: Optional[bool] = None
 
 
@@ -233,48 +233,53 @@ def solve(
 
 def track(
     arm: str,
-    target_in_base,
-    q_seed,
+    target_in_base: np.ndarray,
+    q_seed: np.ndarray,
     *,
     tol: float = 1e-9,
     max_iters: int = 6,
     artifact_set: Optional[str] = None,
 ) -> Tuple[Optional[np.ndarray], float]:
-    """Newton from ``q_seed`` to a target a small step from the seed's pose: the solution on the seed's branch, ~5x
+    """Newton from ``q_seed`` to a target a small step from the seed's pose: the solution on the seed's branch, ~4x
     faster than :func:`solve` (path following warm-starts here).
-
-    The Jacobian at the seed serves the first iterations (a step of a few mm closes in about two); a longer step gets
-    a fresh one every two iterations.
 
     Args:
         arm (str): "left" or "right".
-        target_in_base: 4x4 tool0 target in the arm's base-link frame, meters.
-        q_seed: 6 joint values the step starts from, kinematic order.
+        target_in_base (np.ndarray): 4x4 tool0 target in the arm's base-link frame, meters.
+        q_seed (np.ndarray): 6 joint values the step starts from, kinematic order.
         tol (float): the largest ``||fk(q) - target||`` (Frobenius) accepted.
         max_iters (int): Newton steps before giving up.
         artifact_set (Optional[str]): which solver set's geometry to use.
 
     Returns:
         Tuple[Optional[np.ndarray], float]: the joints (None when Newton does not close; then use :func:`solve`),
-        and the smallest singular value of the Jacobian at the seed: small near a straight elbow or wrist, where
-        another branch may lie close.
+        and the smallest singular value of the Jacobian at the seed and at the answer, whichever is less: small near
+        a straight elbow or wrist, where another branch may lie close.
     """
     module = _get_module(arm, artifact_set)
     target = np.asarray(target_in_base, dtype=float)
     q = np.array(q_seed, dtype=float)
     jacobian = spatial_jacobian(module, q)
-    sigma = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
-    for iteration in range(max_iters):
+    sigma = _smallest_singular_value(jacobian)
+    for iteration in range(max_iters + 1):
         pose = module.fk(q)
         if np.linalg.norm(pose - target) < tol:
-            return q, sigma
+            return q, min(sigma, _smallest_singular_value(spatial_jacobian(module, q)))
+        if iteration == max_iters:
+            break
         if iteration and iteration % 2 == 0:
+            # A longer step: a fresh Jacobian (the seed's closes a step of a few mm in about two iterations).
             jacobian = spatial_jacobian(module, q)
         try:
             q = q + np.linalg.solve(jacobian, _spatial_twist(pose, target))
         except np.linalg.LinAlgError:
-            return None, sigma
-    return (q if np.linalg.norm(module.fk(q) - target) < tol else None), sigma
+            break
+    return None, sigma
+
+
+def _smallest_singular_value(matrix: np.ndarray) -> float:
+    """The smallest singular value of a matrix."""
+    return float(np.linalg.svd(matrix, compute_uv=False)[-1])
 
 
 def _spatial_twist(pose: np.ndarray, target: np.ndarray) -> np.ndarray:
@@ -291,7 +296,7 @@ def _spatial_twist(pose: np.ndarray, target: np.ndarray) -> np.ndarray:
                      target[2, 3] - pz + px * wy - py * wx, wx, wy, wz])
 
 
-def spatial_jacobian(module, q) -> np.ndarray:
+def spatial_jacobian(module: Any, q: np.ndarray) -> np.ndarray:
     """The solver module's ``_spatial_jacobian`` (columns ``(p_i x z_i, z_i)``), from its chain constants, ~3x faster.
 
     Args:
@@ -301,9 +306,9 @@ def spatial_jacobian(module, q) -> np.ndarray:
     Returns:
         np.ndarray: 6 x n, the linear rows first.
     """
-    axes = _UNIT_AXES.get(id(module))
+    axes = _UNIT_AXES.get(module)
     if axes is None:
-        axes = _UNIT_AXES[id(module)] = [np.asarray(a, dtype=float) / np.linalg.norm(a) for a in module._JOINT_AXES]
+        axes = _UNIT_AXES[module] = [np.asarray(a, dtype=float) / np.linalg.norm(a) for a in module._JOINT_AXES]
     jacobian = np.empty((6, len(axes)))
     chain = np.eye(4)
     turn = np.eye(4)

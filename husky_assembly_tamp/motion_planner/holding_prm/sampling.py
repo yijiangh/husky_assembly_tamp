@@ -33,8 +33,9 @@ from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from compas_fab.backends import CollisionCheckError
-from scaffolding_assembly_core.mirrors import compas_fab as core_compas_fab
+import pybullet as p
+from compas_fab.backends import CollisionCheckError, PyBulletPlanner
+from compas_fab.robots import RobotCellState
 from scaffolding_assembly_core.mirrors.compas_fab import SearchCheck
 
 from husky_assembly_tamp.keyframe.ssik_inprocess import solve, track
@@ -65,8 +66,8 @@ HOLDING_CHECK_ROT_RAD = 1e-4
 SAMPLING_MODES = ("anchor_box", "anchor_gauss", "anchor_line", "global_box", "path_tube")
 
 # * A step of a path trusts Newton from the step before (:func:`arm_branches_near`) only this far from a straight
-# * elbow or wrist, where two branches may lie close (smallest singular value of the arm's Jacobian; on 261120_ B20
-# * every tie had under 0.019), and only for joint moves up to WARM_STEP_RAD; else every branch is solved.
+# * elbow or wrist, where two branches may lie close (smallest singular value of the arm's Jacobian at both ends of
+# * the step; ties on real roadmaps sat under 0.02), and only for joint moves up to WARM_STEP_RAD.
 WARM_SIGMA_MIN = 0.03
 WARM_STEP_RAD = 0.1
 
@@ -88,46 +89,73 @@ def make_collision_fn(scene) -> Callable[[Sequence[float]], bool]:
     return fast_collision_fn(scene.planner, scene.template_state, scene.problem.joint_names_12)
 
 
+def tool_pairs(state, tool_names: Sequence[str], standing_only: bool = False) -> List[Tuple[str, str]]:
+    """Each shown gripper against every other shown tool, once: the pairs compas_fab leaves unchecked (the monitor's
+    CC.6; another robot counts as a tool).
+
+    Args:
+        state: the cell state (who is shown, who rides on an arm).
+        tool_names (Sequence[str]): the tools in the world.
+        standing_only (bool): only against the tools that do not ride on the robot.
+
+    Returns:
+        List[Tuple[str, str]]: tool names, the gripper first.
+    """
+    shown = [name for name in tool_names if not state.tool_states[name].is_hidden]
+    grippers = [name for name in shown if state.tool_states[name].attached_to_group]
+    others = [name for name in shown if not (standing_only and state.tool_states[name].attached_to_group)]
+    return [(a, b) for i, a in enumerate(grippers) for b in others
+            if b != a and (b not in grippers or b in grippers[i:])]
+
+
 class _PlacedWorld:
     """What the core's ``SearchCheck`` reads from its mirror, taken from a compas_fab planner and a state."""
 
-    def __init__(self, planner, state):
-        self.client, self.state, self.cell, self.robot_id = planner.client, state, planner.client.robot_cell, "robot"
+    def __init__(self, planner: PyBulletPlanner, state: RobotCellState):
+        self.client = planner.client
+        self.cell = planner.client.robot_cell
+        self.state = state
+        self.robot_id = "robot"
 
     def tool_pairs(self) -> List[Tuple[str, str]]:
-        """The two grippers against each other, as the monitor checks them (read by newer cores' SearchCheck)."""
-        return core_compas_fab.tool_pairs(self.state.tool_states, self.client.tools_puids)
+        """The tool against tool pairs (newer cores' ``SearchCheck`` asks; older ones find the same themselves)."""
+        return tool_pairs(self.state, list(self.client.tools_puids))
 
 
-def _watch_placement(planner) -> None:
-    """Make ``planner.placed_for`` forget which fast check placed the world, each time compas_fab places it."""
+def _watch_placement(planner: PyBulletPlanner) -> None:
+    """Count the planner's cell loads (``cell_loads``) and make ``placed_for`` forget which fast check placed the
+    world, each time compas_fab places it."""
     if hasattr(planner, "placed_for"):
         return
-    place = planner.set_robot_cell_state
+    place, load = planner.set_robot_cell_state, planner.set_robot_cell
 
     def set_robot_cell_state(state):
         planner.placed_for = None
         return place(state)
 
-    planner.set_robot_cell_state = set_robot_cell_state
-    planner.placed_for = None
+    def set_robot_cell(*args, **kwargs):
+        planner.cell_loads += 1
+        planner.placed_for = None
+        return load(*args, **kwargs)
+
+    planner.set_robot_cell_state, planner.set_robot_cell = set_robot_cell_state, set_robot_cell
+    planner.placed_for, planner.cell_loads = None, 0
 
 
-def fast_collision_fn(planner, state, joint_names_12: Sequence[str]) -> Callable[[Sequence[float]], bool]:
-    """compas_fab's ``check_collision`` of ``state`` at any twelve arm joints, ~17x faster (the core's ``SearchCheck``).
+def fast_collision_fn(planner: PyBulletPlanner, state: RobotCellState,
+                      joint_names_12: Sequence[str]) -> Callable[[Sequence[float]], bool]:
+    """compas_fab's ``check_collision`` of ``state`` at any twelve arm joints, plus each gripper against every other
+    shown tool (:func:`tool_pairs`), ~17x faster (the core's ``SearchCheck``).
 
-    The pairs to check are found once; a call only moves the arms and what they carry, then asks PyBullet for each
-    pair. Same verdicts as compas_fab, plus the two grippers against each other, as the monitor checks.
+    The pairs are found once; a call moves the arms and what they carry, placing the world again first when anything
+    else placed it through the planner since.
 
     - ! Two things standing still that touch are not reported (compas_fab reports them on every call).
-    - Whatever else places the world through the planner (another state's check, IK), the next call places this
-      state again first.
-    - A body carried on a tool, which ``SearchCheck`` would not move, keeps compas_fab's check.
-    - ! Make a new check after the planner loads another cell: this one refuses to run.
+    - ! Make a new check after the planner loads a cell again: this one refuses to run.
 
     Args:
-        planner: a compas_fab ``PyBulletPlanner`` with the cell loaded.
-        state: the state to check (base pose, attachments, hidden flags, allowances); not changed.
+        planner (PyBulletPlanner): the planner, with the cell loaded.
+        state (RobotCellState): the state to check (base pose, attachments, hidden flags, allowances); not changed.
         joint_names_12 (Sequence[str]): the twelve arm joints, in the order of the values checked.
 
     Returns:
@@ -135,16 +163,16 @@ def fast_collision_fn(planner, state, joint_names_12: Sequence[str]) -> Callable
     """
     names = list(joint_names_12)
     if any(body.attached_to_tool and not body.is_hidden for body in state.rigid_body_states.values()):
-        return compas_fab_check(planner, state.copy(), names, {"verbose": False})
+        # * SearchCheck moves only what hangs on a link: a body carried on a tool keeps compas_fab's check.
+        return compas_fab_check(planner, state.copy(), names, {"verbose": False}, standing_only=False)
     _watch_placement(planner)
     planner.set_robot_cell_state(state)
     check = SearchCheck(_PlacedWorld(planner, state), names)
-    planner.placed_for = check
-    cell = planner.client.robot_cell
+    planner.placed_for, loads = check, planner.cell_loads
 
     def collides(conf12: Sequence[float]) -> bool:
-        if planner.client.robot_cell is not cell:
-            raise RuntimeError("The planner holds another cell since this collision check was made; make a new one.")
+        if planner.cell_loads != loads:
+            raise RuntimeError("The planner loaded a cell since this collision check was made; make a new one.")
         if planner.placed_for is not check:
             planner.set_robot_cell_state(state)
             planner.placed_for = check
@@ -153,16 +181,34 @@ def fast_collision_fn(planner, state, joint_names_12: Sequence[str]) -> Callable
     return collides
 
 
-def compas_fab_check(planner, state, names: List[str], options: Dict[str, Any]) -> Callable[[Sequence[float]], bool]:
-    """A check that writes the joints into its own ``state`` (no copy per call) and asks compas_fab."""
-    def collides(conf12: Sequence[float]) -> bool:
-        for name, value in zip(names, conf12):
+def compas_fab_check(planner: PyBulletPlanner, state: RobotCellState, names: List[str], options: Dict[str, Any],
+                     standing_only: bool) -> Callable[[Sequence[float]], bool]:
+    """compas_fab's ``check_collision`` at any joint values, then the :func:`tool_pairs` it leaves unchecked.
+
+    Args:
+        planner (PyBulletPlanner): the planner, with the cell loaded.
+        state (RobotCellState): the state to check; its joints are written on every call (no copy per call).
+        names (List[str]): the joints, in the order of the values checked.
+        options (Dict[str, Any]): compas_fab's check options.
+        standing_only (bool): the grippers only against the tools that do not ride on the robot.
+
+    Returns:
+        Callable[[Sequence[float]], bool]: ``conf -> True if colliding``.
+    """
+    client = planner.client
+    bodies = [(client.tools_puids[a], client.tools_puids[b])
+              for a, b in tool_pairs(state, list(client.tools_puids), standing_only)]
+
+    def collides(conf: Sequence[float]) -> bool:
+        for name, value in zip(names, conf):
             state.robot_configuration[name] = float(value)
         try:
             planner.check_collision(state, options=options)
         except CollisionCheckError:
             return True
-        return False
+        # compas_fab left the world at these joints.
+        return any(p.getClosestPoints(a, b, 0.0, physicsClientId=client.client_id) for a, b in bodies)
+
     return collides
 
 
@@ -175,7 +221,7 @@ def compas_fab_check(planner, state, names: List[str], options: Dict[str, Any]) 
 # any scene. What a new scene adds is everything that does NOT ride on the
 # robot: built bars and joints, a support robot. The functions below check
 # one part or the other on a private copy of the cell state (who is hidden,
-# who may touch whom); the collision rules are compas_fab's.
+# who may touch whom), by compas_fab's rules plus the tool pairs it skips.
 
 
 def is_carried(body_state) -> bool:
@@ -240,9 +286,10 @@ def make_collision_fns(planner, template_state,
     """Three collision checks on one scene: everything, the robot side only, the scene only.
 
     ``full`` and ``robot_side`` are :func:`fast_collision_fn`; ``scene_only``
-    asks compas_fab, which can skip the robot's self-check. For any
-    configuration, ``full`` is true exactly when ``robot_side`` or
-    ``scene_only`` is (a test checks this on real scenes).
+    asks compas_fab, which can skip the robot's self-check, and checks the
+    grippers against the standing tools. For any configuration, ``full`` is
+    true exactly when ``robot_side`` or ``scene_only`` is (a test checks this
+    on a real scene).
 
     Args:
         planner: a compas_fab ``PyBulletPlanner`` with the cell loaded.
@@ -261,7 +308,7 @@ def make_collision_fns(planner, template_state,
         "robot_side": fast_collision_fn(planner, robot_side_state(template_state), names),
         # The robot's self-check belongs to the robot side: skip it here.
         "scene_only": compas_fab_check(planner, scene_only_state(template_state, links), names,
-                                        {"verbose": False, "_skip_cc1": True}),
+                                        {"verbose": False, "_skip_cc1": True}, standing_only=True),
     }
 
 

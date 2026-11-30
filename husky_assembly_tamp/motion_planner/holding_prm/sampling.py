@@ -89,12 +89,12 @@ def make_collision_fn(scene) -> Callable[[Sequence[float]], bool]:
     return fast_collision_fn(scene.planner, scene.template_state, scene.problem.joint_names_12)
 
 
-def tool_pairs(state, tool_names: Sequence[str], standing_only: bool = False) -> List[Tuple[str, str]]:
+def tool_pairs(state: Any, tool_names: Sequence[str], standing_only: bool = False) -> List[Tuple[str, str]]:
     """Each shown gripper against every other shown tool, once: the pairs compas_fab leaves unchecked (the monitor's
     CC.6; another robot counts as a tool).
 
     Args:
-        state: the cell state (who is shown, who rides on an arm).
+        state (Any): the cell state (who is shown, who rides on an arm).
         tool_names (Sequence[str]): the tools in the world.
         standing_only (bool): only against the tools that do not ride on the robot.
 
@@ -196,8 +196,7 @@ def compas_fab_check(planner: PyBulletPlanner, state: RobotCellState, names: Lis
         Callable[[Sequence[float]], bool]: ``conf -> True if colliding``.
     """
     client = planner.client
-    bodies = [(client.tools_puids[a], client.tools_puids[b])
-              for a, b in tool_pairs(state, list(client.tools_puids), standing_only)]
+    pairs = tool_pairs(state, list(client.tools_puids), standing_only)
 
     def collides(conf: Sequence[float]) -> bool:
         for name, value in zip(names, conf):
@@ -206,8 +205,9 @@ def compas_fab_check(planner: PyBulletPlanner, state: RobotCellState, names: Lis
             planner.check_collision(state, options=options)
         except CollisionCheckError:
             return True
-        # compas_fab left the world at these joints.
-        return any(p.getClosestPoints(a, b, 0.0, physicsClientId=client.client_id) for a, b in bodies)
+        # compas_fab left the world at these joints; the body ids are looked up now, as a cell load renews them.
+        bodies = client.tools_puids
+        return any(p.getClosestPoints(bodies[a], bodies[b], 0.0, physicsClientId=client.client_id) for a, b in pairs)
 
     return collides
 

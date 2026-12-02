@@ -492,6 +492,71 @@ def round_dual_arm_pose_path(
         tolerance /= 2.0
 
 
+#: The largest joint move between two rows of a held path, radians. Between rows the arms run straight joint lines,
+#: which leave the grasp by about the square of the step (B35: 0.38 mm at 3.5°); 1.5° keeps it under ~0.1 mm.
+DENSE_JOINT_STEP = math.radians(1.5)
+
+
+def densify_dual_arm_path(path_poses: Sequence[PoseLike], path_confs: Sequence[FullConf], *, scene: Dict[str, Any],
+                          joint_collision_fn: Optional[Callable[[FullConf], bool]] = None,
+                          joint_continuity_threshold_rad: Optional[float] = None,
+                          max_step: float = DENSE_JOINT_STEP,
+                          profile_out: Optional[Dict[str, Any]] = None) -> Tuple[List[PoseLike], List[FullConf]]:
+    """Split every step of a held path that moves a joint more than ``max_step``: bar poses between, solved by IK.
+
+    The new rows hold the bar exactly, as the others do, and pass the same continuity gate and collision check
+    (``reconstruct_joint_path_for_pose_path``, seeded from the row before). A split is kept only if every step it
+    makes, into the next row too, is smaller than the step it replaces: so it never makes a step worse, stays on the
+    next row's branch and within the gate. ``max_step`` is a target: equal bar pieces give nearly, not exactly,
+    equal joint steps.
+
+    Args:
+        path_poses (Sequence[PoseLike]): the bar poses, start first.
+        path_confs (Sequence[FullConf]): the joints at each (kept exactly).
+        scene (Dict[str, Any]): the solver context of ``reconstruct_joint_path_for_pose_path``.
+        joint_collision_fn (Optional[Callable[[FullConf], bool]]): the full collision predicate (True = colliding).
+        joint_continuity_threshold_rad (Optional[float]): the per-step joint gate.
+        max_step (float): the joint move between two rows to split down to, radians.
+        profile_out (Optional[Dict[str, Any]]): filled with ``split`` and ``kept`` (steps), ``added`` (rows),
+            ``max_step_deg``, ``wall_s``.
+
+    Returns:
+        Tuple[List[PoseLike], List[FullConf]]: the poses and joints with the new rows in place.
+
+    Raises:
+        ValueError: If the poses and joints differ in number, or the path is empty.
+    """
+    if len(path_poses) != len(path_confs) or not path_confs:
+        raise ValueError(f"{len(path_poses)} poses and {len(path_confs)} joint rows: densify needs as many of each")
+    started = time.perf_counter()
+    profile: Dict[str, Any] = profile_out if profile_out is not None else {}
+    confs = [np.asarray(conf, dtype=float) for conf in path_confs]
+    poses_out: List[PoseLike] = [path_poses[0]]
+    confs_out: List[FullConf] = [confs[0]]
+    split = kept = added = 0
+    for k in range(1, len(confs)):
+        step = float(np.max(np.abs(confs[k] - confs[k - 1])))
+        pieces = int(math.ceil(step / max_step - 1e-9))
+        if pieces > 1:
+            a = tuple(np.asarray(v, dtype=float) for v in path_poses[k - 1])
+            b = tuple(np.asarray(v, dtype=float) for v in path_poses[k])
+            between = [_between(a, b, i / pieces) for i in range(1, pieces)]
+            walked, _reason = reconstruct_joint_path_for_pose_path(
+                scene, [path_poses[k - 1], *between], confs[k - 1], joint_collision_fn,
+                joint_continuity_threshold_rad)
+            if walked is not None and float(np.max(np.abs(np.diff([*walked, confs[k]], axis=0)))) < step:
+                poses_out += [(tuple(float(v) for v in p), tuple(float(v) for v in q)) for p, q in between]
+                confs_out += [np.asarray(q, dtype=float) for q in walked[1:]]
+                split, added = split + 1, added + len(between)
+            else:
+                kept += 1
+        poses_out.append(path_poses[k])
+        confs_out.append(confs[k])
+    profile.update({"split": split, "kept": kept, "added": added, "max_step_deg": math.degrees(max_step),
+                    "wall_s": time.perf_counter() - started})
+    return poses_out, confs_out
+
+
 def _blamed_corners(info: Dict[str, Any], owner: Sequence[int], radii: Sequence[float],
                     n_poses: int) -> Optional[List[int]]:
     """The corners to shrink after a failed re-solve, or None when no radius can help.

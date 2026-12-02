@@ -956,6 +956,27 @@ def _round_corners(info: Dict[str, Any], options: Dict[str, Any], path_poses, pa
     return path_poses, path_confs
 
 
+def _densify(info: Dict[str, Any], path_poses, path_confs, post_scene, joint_collision_fn, threshold,
+             max_step: Optional[float]) -> Tuple[Any, Any]:
+    """Split a found path's large joint steps with rows solved by IK between (``smooth.densify_dual_arm_path``).
+
+    Records the report as ``info["densify_profile"]`` and the new poses as ``info["path_poses"]``. ``max_step`` None
+    is ``smooth.DENSE_JOINT_STEP``.
+    """
+    from .dual_arm_task_space_rrt.smooth import DENSE_JOINT_STEP, densify_dual_arm_path
+
+    max_step = DENSE_JOINT_STEP if max_step is None else max_step
+
+    profile: Dict[str, Any] = {}
+    path_poses, path_confs = densify_dual_arm_path(path_poses, path_confs, scene=post_scene,
+                                                   joint_collision_fn=joint_collision_fn,
+                                                   joint_continuity_threshold_rad=threshold, max_step=max_step,
+                                                   profile_out=profile)
+    info["densify_profile"] = profile
+    info["path_poses"] = path_poses
+    return path_poses, path_confs
+
+
 def plan_constrained_dual_arm(
     planner,
     start_state: RobotCellState,
@@ -990,6 +1011,7 @@ def plan_constrained_dual_arm(
     backend: str = "birrt",
     prm_options: Optional[Dict[str, Any]] = None,
     round_corners: Optional[Dict[str, Any]] = None,
+    densify_step: Optional[float] = None,
     goal_accept: Optional[Callable[[np.ndarray], str]] = None,
     floor: bool = True,
     strict_contacts: bool = True,
@@ -1057,6 +1079,12 @@ def plan_constrained_dual_arm(
     verdict as ``info["repair"]``, and a path is returned only when the repair
     succeeded (``failure_reason`` = ``repair_<cause>`` otherwise). Smoothing
     then runs with the same strict settings, so it keeps the path valid.
+
+    ``densify_step`` (radians; None = ``smooth.DENSE_JOINT_STEP``, 1.5°; 0 =
+    off) then splits every joint step larger than it with bar poses solved
+    by IK between, so the straight joint lines between rows keep the grasp
+    (``smooth.densify_dual_arm_path``); its report is
+    ``info["densify_profile"]``.
 
     ``round_corners`` (None = off) rounds the corners of the found bar path
     in pose space after the smoothing (``smooth.round_dual_arm_pose_path``,
@@ -1220,6 +1248,7 @@ def plan_constrained_dual_arm(
                 repair=repair,
                 prm_options=prm_options,
                 round_corners=round_corners,
+                densify_step=densify_step,
                 goal_accept=goal_accept,
                 start_accept=start_accept,
                 pools=pools,
@@ -1506,6 +1535,9 @@ def plan_constrained_dual_arm(
             path_poses, path_confs = _round_corners(
                 info, round_corners, path_poses, path_confs, post_scene, joint_collision_fn, feature_points,
                 position_res, rotation_res, post_threshold)
+        if densify_step != 0.0 and path_poses is not None and path_confs is not None:
+            path_poses, path_confs = _densify(info, path_poses, path_confs, post_scene, joint_collision_fn,
+                                              post_threshold, densify_step)
 
     # Restore: WorldSaver already rewound the pybullet world; this re-syncs
     # cfab's Python-side cache to start_state (the RRT's last collision check
@@ -1546,6 +1578,7 @@ def _plan_constrained_dual_arm_on_roadmap(
     repair: Optional[Dict[str, Any]],
     prm_options: Optional[Dict[str, Any]],
     round_corners: Optional[Dict[str, Any]] = None,
+    densify_step: Optional[float] = None,
     goal_accept: Optional[Callable[[np.ndarray], str]] = None,
     start_accept: Optional[Callable[[np.ndarray], str]] = None,
     pools: Optional[List[Any]] = None,
@@ -1580,6 +1613,7 @@ def _plan_constrained_dual_arm_on_roadmap(
         repair (Optional[Dict[str, Any]]): re-solve the path with the production repair.
         prm_options (Optional[Dict[str, Any]]): ``roadmap_dir`` and the optional settings.
         round_corners (Optional[Dict[str, Any]]): round the path's corners afterwards (see the caller).
+        densify_step (Optional[float]): split the path's joint steps down to this, radians (see the caller).
         goal_accept (Optional[Callable[[np.ndarray], str]]): the caller's say on an end posture (see the caller).
         start_accept (Optional[Callable[[np.ndarray], str]]): the caller's say on a loading posture (see the caller).
         pools (Optional[List[Any]]): gets the plan's worker pool, which the caller closes; with it the finished
@@ -1698,7 +1732,7 @@ def _plan_constrained_dual_arm_on_roadmap(
     post_threshold = (repair or {}).get("joint_continuity_threshold_rad") or info["joint_continuity_threshold_rad"]
     # * The path as each step leaves it: the dense check returns the latest one that passes.
     stages = [("route", path_poses, path_confs)]
-    if repair is not None or enable_smoothing or round_corners is not None:
+    if repair is not None or enable_smoothing or round_corners is not None or densify_step != 0.0:
         post_start = perf_counter()
         with pp.WorldSaver():
             joint_collision_fn = _build_cfab_collision_fn(planner, start_state, joint_names_12)
@@ -1751,6 +1785,11 @@ def _plan_constrained_dual_arm_on_roadmap(
                     feature_points if feature_points is not None else get_bar_feature_points(),
                     position_res, rotation_res, post_threshold)
                 stages.append(("rounded", path_poses, path_confs))
+            if densify_step != 0.0 and path_poses is not None and path_confs is not None:
+                path_poses, path_confs = _densify(info, path_poses, path_confs, post_scene, joint_collision_fn,
+                                                  post_threshold, densify_step)
+                if info["densify_profile"]["added"]:
+                    stages.append(("densified", path_poses, path_confs))
         prm_info.setdefault("timings", {})["post_process_s"] = perf_counter() - post_start
         planner.set_robot_cell_state(start_state)
 

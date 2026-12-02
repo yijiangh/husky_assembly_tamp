@@ -203,6 +203,7 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         "start_from": start_from, "strict_contacts": info.get("strict_contacts"),
         # The time after the roadmap's answer: repair, smoothing, corner rounding.
         "post": {"smooth": _plain(info.get("smooth_profile")), "round": _plain(info.get("round_profile")),
+                 "densify": _plain(info.get("densify_profile")),
                  "repair": _plain(info.get("repair"))},
         # The search backend: how hard it worked. Only plain numbers and the stop reasons are kept.
         "search": {key: value for key, value in profile.items()

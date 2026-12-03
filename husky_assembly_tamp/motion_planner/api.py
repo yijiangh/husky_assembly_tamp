@@ -50,7 +50,7 @@ from compas_fab.robots import (
 from compas_robots.model import Joint
 
 # * This package — shared ssik helpers (backend switch, branch enumeration).
-from husky_assembly_tamp.motion_planner import ssik_ik
+from husky_assembly_tamp.motion_planner import ik_labels, ssik_ik
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.floor import floor_added
 
@@ -410,6 +410,49 @@ def _ssik_pair_goal_branch_with_home(
     if report is not None:
         report["cross_distance_deg"] = None
     return goal_conf_fallback
+
+
+def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_conf, goal_conf, world_from_bar_goal,
+                            goal_pinned: bool, check_collision: bool):
+    """The goal posture on the start's IK solutions (``ik_labels``), and both ends' labels.
+
+    A goal that already is on them comes back as given. Otherwise, unless the caller pinned the goal joints, the goal
+    pose's branch pair with the start's labels on both arms is taken when it is collision-free.
+
+    Args:
+        planner: the compas_fab planner, the cell loaded; left at ``start_state``.
+        start_state: the state the plan runs on.
+        joint_names_12 (Sequence[str]): the twelve arm joints.
+        scene (dict): ``robot``, ``arm_joints``, the two tool links and the two grasps, as the search's IK context.
+        start_conf: the start's twelve joints.
+        goal_conf: the goal's twelve joints, as given or as first picked.
+        world_from_bar_goal: the goal bar pose, PyBullet ``(pos, quat)``.
+        goal_pinned (bool): the caller gave the goal joints: they are not changed.
+        check_collision (bool): only take a collision-free pair.
+
+    Returns:
+        Tuple[np.ndarray, dict, bool]: the goal to plan to, the ends' labels (``start``, ``goal``, ``same``,
+        ``goal_repicked``), and whether both ends are on the same solutions.
+    """
+    from .dual_arm_task_space_rrt.core import solve_endpoint_dual_arm_ik
+
+    ends = {"start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf),
+            "same": ik_labels.same_solutions(start_conf, goal_conf), "goal_repicked": False}
+    if ends["same"] or goal_pinned:
+        return goal_conf, ends, ends["same"]
+    collides = _build_cfab_collision_fn(planner, start_state, joint_names_12) if check_collision else None
+    # * Every branch pair at the goal pose, nearest the start first; one off the start's labels counts as refused.
+    other = solve_endpoint_dual_arm_ik(
+        **{key: scene[key] for key in ("robot", "arm_joints", "tool_link_left", "tool_link_right",
+                                       "grasp_bar_from_left", "grasp_bar_from_right")},
+        bar_pose=world_from_bar_goal, seed_conf=start_conf, rng=np.random.default_rng(0), max_attempts=1,
+        collision_fn=lambda conf: (not ik_labels.same_solutions(start_conf, conf)
+                                   or (collides is not None and collides(conf))))
+    planner.set_robot_cell_state(start_state)
+    if other is None:
+        return goal_conf, ends, False
+    ends.update(goal_first_pick=ends["goal"], goal=ik_labels.labels_info(other), same=True, goal_repicked=True)
+    return np.asarray(other, dtype=float), ends, True
 
 
 # How long the goal-branch probe may spend proving that an authored goal conf
@@ -1105,6 +1148,13 @@ def plan_constrained_dual_arm(
     be the clear winner. Set ``use_birrt=False`` to fall back to the archival
     single start-rooted tree (``plan_pose_rrt``), kept only for comparison.
 
+    Both ends must be the same IK solution on both arms (``ik_labels``:
+    the bar-space search cannot change solution), reported as
+    ``info["ik_solutions"]``. With a start from ``start_state`` and
+    ``goal_ee_frames`` the goal posture is picked on the start's solutions;
+    when none is collision-free, or ``goal_conf`` is on other ones, nothing is
+    searched: ``failure_reason`` is ``ends_on_different_ik_solutions``.
+
     Exactly one of ``goal_conf`` (12-vec / Configuration) or
     ``goal_ee_frames`` (dict ``{'left': Frame, 'right': Frame}``) must be
     given. The latter matches the Rhino-exported Movement schema where M1
@@ -1313,6 +1363,10 @@ def plan_constrained_dual_arm(
                 "path_poses": path_poses,
                 "start_conf": [float(v) for v in start_conf],
                 "world_from_bar_start": world_from_bar_start,
+                "ik_solutions": {"start": ik_labels.labels_info(path_confs[0]),
+                                 "goal": ik_labels.labels_info(path_confs[-1]),
+                                 "same": ik_labels.same_solutions(path_confs[0], path_confs[-1]),
+                                 "goal_repicked": False},
             }
             # The derivation's own record rides along, so a run file can show
             # the sweep that produced this corridor.
@@ -1369,6 +1423,19 @@ def plan_constrained_dual_arm(
         world_from_bar_goal = pp.multiply(
             world_from_tool0_L_goal, pp.invert(grasp_bar_from_left),
         )
+        if stage >= 2 and ssik_ik.ik_backend() == "ssik":
+            # * Both ends on the same IK solutions, or no search: the bar-space search cannot change solution.
+            goal_conf_arr, ik_solutions, same = _goal_on_start_solution(
+                planner, start_state, joint_names_12,
+                {"robot": robot_puid, "arm_joints": arm_joints, "tool_link_left": tool_link_left,
+                 "tool_link_right": tool_link_right, "grasp_bar_from_left": grasp_bar_from_left,
+                 "grasp_bar_from_right": grasp_bar_from_right},
+                start_conf, goal_conf_arr, world_from_bar_goal, goal_pinned=goal_conf is not None,
+                check_collision=stage >= 3)
+            if not same:
+                return None, {"failure_reason": "ends_on_different_ik_solutions", "ik_solutions": ik_solutions,
+                              "start_conf": [float(v) for v in start_conf],
+                              "goal_conf": [float(v) for v in goal_conf_arr]}
     if feature_points is None:
         feature_points = get_bar_feature_points()
 
@@ -1391,6 +1458,11 @@ def plan_constrained_dual_arm(
     }
     info["start_conf"] = [float(v) for v in start_conf]
     info["world_from_bar_start"] = world_from_bar_start
+    if enable_ik and ssik_ik.ik_backend() == "ssik":
+        # Which IK solutions the two ends are (a derived start is only reported, never refused).
+        info["ik_solutions"] = ik_solutions if not derive_start else {
+            "start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf_arr),
+            "same": ik_labels.same_solutions(start_conf, goal_conf_arr), "goal_repicked": False}
     if derive_start:
         info["derived_start_conf"] = derive_info.get("derived_start_conf")
         for key in ("tracked", "context", "stage_times"):

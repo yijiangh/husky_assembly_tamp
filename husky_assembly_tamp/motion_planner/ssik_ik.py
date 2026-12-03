@@ -152,6 +152,33 @@ def rebranch_toward_seed(
     return q
 
 
+def roomiest_turns(q: Sequence[float], limits: Sequence) -> np.ndarray:
+    """Each joint on its whole-turn copy with the most room to its limits: the same posture, least likely to run into
+    a limit on the way.
+
+    Args:
+        q (Sequence[float]): joint values, radians.
+        limits (Sequence): per-joint ``(lower, upper)`` bounds.
+
+    Returns:
+        np.ndarray: the copy; a joint with no roomier turn inside its limits is unchanged.
+    """
+    out = np.array(q, dtype=float)
+    for i, (lo, hi) in enumerate(limits):
+        copies = out[i] + 2.0 * np.pi * np.arange(-2, 3)
+        room = np.minimum(copies - lo, hi - copies)
+        # The joint's own turn wins a tie.
+        if room.max() > room[2] + 1e-9:
+            out[i] = copies[int(np.argmax(room))]
+    return out
+
+
+def joints_near_limits(q: Sequence[float], limits: Sequence, within: float) -> List[Dict[str, float]]:
+    """The joints closer than ``within`` radians to a limit, each as ``{"index", "value", "room"}`` (radians)."""
+    return [{"index": i, "value": float(value), "room": float(min(value - lo, hi - value))}
+            for i, (value, (lo, hi)) in enumerate(zip(q, limits)) if min(value - lo, hi - value) < within]
+
+
 def ssik_arm_branches(
     robot: int,
     arm: str,

@@ -49,7 +49,8 @@ from compas_fab.robots import (
 )
 from compas_robots.model import Joint
 
-# * This package — shared ssik helpers (backend switch, branch enumeration).
+from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
+# * This package — shared ssik helpers (backend switch, branch enumeration), the IK solution labels.
 from husky_assembly_tamp.motion_planner import ik_labels, ssik_ik
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.floor import floor_added
@@ -412,6 +413,33 @@ def _ssik_pair_goal_branch_with_home(
     return goal_conf_fallback
 
 
+#: A fixed start with a joint this close to a limit is reported (``info["start_near_limit"]``): the search has
+#: little room there, and the same posture a whole turn away may have had more.
+START_LIMIT_WARN_RAD = float(np.radians(5.0))
+
+
+def _on_roomiest_turns(conf12) -> np.ndarray:
+    """Twelve arm joints with each on the whole turn that has the most room to its limits (the same posture)."""
+    conf = np.array(conf12, dtype=float)
+    for arm, part in ssik_ik.ARM_SLICE.items():
+        conf[part] = ssik_ik.roomiest_turns(conf[part], joint_limits(arm))
+    return conf
+
+
+def _start_near_limits(start_conf, joint_names_12) -> List[Dict[str, Any]]:
+    """The joints of a fixed start within ``START_LIMIT_WARN_RAD`` of a limit: name, value and room in degrees, and
+    whether a whole turn away the same posture has more room."""
+    start, roomiest, found = np.asarray(start_conf, dtype=float), _on_roomiest_turns(start_conf), []
+    for arm, part in ssik_ik.ARM_SLICE.items():
+        for near in ssik_ik.joints_near_limits(start[part], joint_limits(arm), START_LIMIT_WARN_RAD):
+            index = part.start + near["index"]
+            found.append({"joint": joint_names_12[index], "value_deg": float(np.degrees(near["value"])),
+                          "room_deg": float(np.degrees(near["room"])),
+                          "roomier_turn_deg": (float(np.degrees(roomiest[index]))
+                                               if roomiest[index] != start[index] else None)})
+    return found
+
+
 def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_conf, goal_conf, world_from_bar_goal,
                             goal_pinned: bool, check_collision: bool):
     """The goal posture on the start's IK solutions (``ik_labels``), and both ends' labels.
@@ -728,6 +756,11 @@ def _derive_constrained_start_for_plan(
             world_from_bar_goal, grasp_bar_from_left, grasp_bar_from_right,
             goal_conf_authored=goal_conf_authored, pairing_report=pairing_report)
         return payload
+
+    if pairing_needed and (goal_ee_frames is not None or not np.allclose(goal_conf_arr, goal_conf_authored)):
+        # * The planner picked this goal posture: put each joint on the whole turn with the most room to its limits.
+        # * The start is tracked from the goal, so it stays on the same turns.
+        goal_conf_arr = _on_roomiest_turns(goal_conf_arr)
 
     # Goal must be collision-free too (mirrors dual_arm_task_space_rrt.run): the
     # frame IK above runs with collision off and may return a colliding branch.
@@ -1154,6 +1187,10 @@ def plan_constrained_dual_arm(
     ``goal_ee_frames`` the goal posture is picked on the start's solutions;
     when none is collision-free, or ``goal_conf`` is on other ones, nothing is
     searched: ``failure_reason`` is ``ends_on_different_ik_solutions``.
+    A goal posture ``derive_start`` picks is put on the whole turns with the
+    most room to the joint limits; a start from ``start_state`` is never
+    changed, its joints within 5 degrees of a limit are reported as
+    ``info["start_near_limit"]``.
 
     Exactly one of ``goal_conf`` (12-vec / Configuration) or
     ``goal_ee_frames`` (dict ``{'left': Frame, 'right': Frame}``) must be
@@ -1463,6 +1500,9 @@ def plan_constrained_dual_arm(
         info["ik_solutions"] = ik_solutions if not derive_start else {
             "start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf_arr),
             "same": ik_labels.same_solutions(start_conf, goal_conf_arr), "goal_repicked": False}
+        if not derive_start:
+            # The robot is where it is: a start at a joint limit is only reported.
+            info["start_near_limit"] = _start_near_limits(start_conf, joint_names_12)
     if derive_start:
         info["derived_start_conf"] = derive_info.get("derived_start_conf")
         for key in ("tracked", "context", "stage_times"):

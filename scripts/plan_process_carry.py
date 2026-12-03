@@ -32,7 +32,9 @@ carry saved before.
 (``benchmark/saved_carry.py``): the carry the monitor loads the bar for.
 ``--start-from`` plans like the monitor then does: from such a carry's first
 row as a fixed start, with its path as a seed (``--start-from auto`` reads the
-roadmap's own), e.g. with ``--base-shift`` for a base parked off.
+roadmap's own), e.g. with ``--base-shift`` for a base parked off. The BiRRT
+takes the fixed start too, without the seed; ``--goal carry`` then ends on the
+carry's last row, and ``--seed`` sets its random seed.
 
 ``scripts/prm_check_solved.py`` checks the saved path on its own, in the same
 scene. The roadmap backend needs the bar's roadmap under
@@ -201,6 +203,10 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         "n_waypoints": None if confs is None else len(confs), "failure_reason": info.get("failure_reason"),
         "base_shift": base_shift, "goal": goal, "follow_on": follow_on, "drive_in": drive_in,
         "start_from": start_from, "strict_contacts": info.get("strict_contacts"),
+        # The two ends: which IK solutions they are, the goal joints planned to, and where the path ends.
+        "ik_solutions": info.get("ik_solutions"), "start_near_limit": info.get("start_near_limit"),
+        "goal_conf": (info.get("context") or {}).get("goal_conf") or info.get("goal_conf"),
+        "path_ends": None if confs is None else [[float(v) for v in confs[0]], [float(v) for v in confs[-1]]],
         # The time after the roadmap's answer: repair, smoothing, corner rounding.
         "post": {"smooth": _plain(info.get("smooth_profile")), "round": _plain(info.get("round_profile")),
                  "densify": _plain(info.get("densify_profile")),
@@ -435,8 +441,6 @@ def plan_carry(args) -> int:
     # * --start-from: the start is fixed, the first row of a carry planned before, and its path seeds the plan.
     seed, seed_file = None, ""
     if args.start_from:
-        if args.cdfm_backend != "prm":
-            raise SystemExit("--start-from needs --cdfm-backend prm.")
         seed_file = args.start_from
         if seed_file == "auto":
             seed_file = carry_path(prm_options_for(args, args.bar, problem_name)["roadmap_dir"])
@@ -445,7 +449,10 @@ def plan_carry(args) -> int:
             raise SystemExit(f"{seed_file} is the carry of {seed['action']}, not of {action.id}.")
         assumed = dict(zip(seed["joint_names"], seed["path"][0]))
         print(f"[plan] start fixed at the first row of {seed_file} ({len(seed['path'])} rows, planned at base "
-              f"({seed['base'][0]:.3f}, {seed['base'][1]:.3f})); its path seeds the plan")
+              f"({seed['base'][0]:.3f}, {seed['base'][1]:.3f}))"
+              + ("; its path seeds the plan" if args.cdfm_backend == "prm" else ""))
+    if args.goal == "carry" and seed is None:
+        raise SystemExit("--goal carry needs --start-from.")
     scene, _action, _movement = carry_scene(process, args.bar, joints=assumed, base=base)
     base_used = scene.robots[robot].base
 
@@ -466,6 +473,8 @@ def plan_carry(args) -> int:
     # * The goal: the authored flange poses (any posture there), or the authored posture itself.
     goal_poses = goal_link_poses(movement, robot)
     goal_conf = goal_joints(movement, robot, names) if args.goal == "joints" else None
+    if args.goal == "carry":
+        goal_conf = [float(v) for v in seed["path"][-1]]
     goal_frames = None if goal_conf is not None else {side: frame_from_pose(pose) for side, pose in goal_poses.items()}
 
     prm_options = prm_options_for(args, args.bar, problem_name) if args.cdfm_backend == "prm" else None
@@ -504,7 +513,7 @@ def plan_carry(args) -> int:
         # * The same arm posture a whole turn apart may or may not let the insert stay inside the joint limits: the
         # * end postures are offered on the turns nearest home and nearest the authored joints.
         prm_options["goal_turn_reference"] = [float(v) for v in authored]
-    if seed is not None:
+    if seed is not None and prm_options:
         # * End on the seed's arm posture (the one its insert was checked from), on its whole turns.
         prm_options["seed_path"] = seed["path"]
         # * Where the robot stood when the carry was planned, and where it stands now: the seed is solved again.
@@ -526,6 +535,7 @@ def plan_carry(args) -> int:
             max_attempts=args.max_attempts,
             use_birrt=True,
             derive_start=seed is None,
+            random_seed=args.seed,
             start_home_anchor=None if args.cdfm_home_anchor == "all" else args.cdfm_home_anchor,
             backend=args.cdfm_backend,
             prm_options=prm_options,
@@ -626,9 +636,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--cdfm-backend", choices=("birrt", "prm"), default="birrt",
                         help="the planner behind plan_constrained_dual_arm: the task-space BiRRT or the "
                              "roadmap precomputed for the bar")
-    parser.add_argument("--goal", choices=("frames", "joints"), default="frames",
-                        help="end at the authored flange poses in any posture (frames, as the report's runs) "
-                             "or exactly at the authored posture (joints)")
+    parser.add_argument("--goal", choices=("frames", "joints", "carry"), default="frames",
+                        help="end at the authored flange poses in any posture (frames, as the report's runs), "
+                             "exactly at the authored posture (joints) or at the last row of --start-from's "
+                             "carry (carry)")
+    parser.add_argument("--seed", type=int, default=None, help="the BiRRT's random seed (default: a new one each run)")
     parser.add_argument("--no-follow-on", action="store_true",
                         help="with --goal frames on the roadmap: take any end posture, without checking that the "
                              "insert and the retreat can be planned from it")

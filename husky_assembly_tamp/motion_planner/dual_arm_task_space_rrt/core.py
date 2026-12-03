@@ -3617,6 +3617,11 @@ def plan_pose_rrt(
     return None, None
 
 
+#: A search to pinned goal joints stops when its paths arrived this often on the goal's posture with the same joints
+#: whole turns away: more searching arrives there again.
+GOAL_WHOLE_TURN_MISSES = 3
+
+
 def plan_pose_birrt(
     robot: int,
     bar_body: int,
@@ -3657,7 +3662,10 @@ def plan_pose_birrt(
 
     A path ends on ``goal_conf``; with ``goal_turns_free`` it may also end on
     the same posture with joints whole turns away (for a goal the caller gave
-    as poses, not as joints).
+    as poses, not as joints). Without it, paths that keep arriving on that
+    posture the same whole turns away (``GOAL_WHOLE_TURN_MISSES`` times) end
+    the search: the outcome is ``goal_on_other_whole_turns``, with the joints
+    arrived on as ``debug_tree_out["arrives_on"]``.
 
     ``endpoint_collision_fn`` is asked about the start and the goal joints as
     well as ``joint_collision_fn``: a fast search check does not see two
@@ -3755,6 +3763,9 @@ def plan_pose_birrt(
     # Why the LAST attempt stopped, for the diagnostics: the time budget or
     # the iteration cap (a connect sets neither and returns directly).
     stopped_on = "max_iterations"
+    # How often a path arrived on the goal's posture with joints whole turns off, per set of turns, and where.
+    whole_turn_misses: Counter = Counter()
+    arrives_on: Optional[np.ndarray] = None
 
     for attempt in range(max_attempts):
         start_time = time.time()
@@ -3989,6 +4000,11 @@ def plan_pose_birrt(
                     if joint_step_exceeds_threshold(end, wanted, joint_continuity_threshold_rad):
                         extend_stop_reasons["stitch_goal_mismatch"] += 1
                         stitched_goal = None
+                        turns = np.round((end - wanted) / (2.0 * np.pi))
+                        if not joint_step_exceeds_threshold(end, wanted + 2.0 * np.pi * turns,
+                                                            joint_continuity_threshold_rad):
+                            whole_turn_misses[tuple(turns)] += 1
+                            arrives_on = end
                 if stitched_goal is not None:
                     path_confs = start_side_confs_raw + stitched_goal
                 else:
@@ -3996,6 +4012,9 @@ def plan_pose_birrt(
                     # pose is the seam), so the rebuilt side runs on into the goal side.
                     rebuilt_start = _stitch_backward(np.asarray(confs_b[id(goal_side_nodes_rev[0])], dtype=float))
                     if rebuilt_start is None:
+                        if max(whole_turn_misses.values(), default=0) >= GOAL_WHOLE_TURN_MISSES:
+                            stopped_on = "goal_on_other_whole_turns"
+                            break
                         continue
                     path_confs = rebuilt_start + list(goal_side_confs_raw)
 
@@ -4019,6 +4038,8 @@ def plan_pose_birrt(
             f"birrt attempt {attempt + 1}/{max_attempts}: no path found "
             f"(tree_a={len(nodes_a)}, tree_b={len(nodes_b)})."
         )
+        if stopped_on == "goal_on_other_whole_turns":
+            break
 
     nodes_a, confs_a, nodes_b, confs_b = best_trees
     update_debug_tree(
@@ -4030,4 +4051,6 @@ def plan_pose_birrt(
     )
     if debug_tree_out is not None:
         debug_tree_out["n_ik_solves"] = n_ik_solves
+        if stopped_on == "goal_on_other_whole_turns":
+            debug_tree_out["arrives_on"] = [float(v) for v in arrives_on]
     return None, None

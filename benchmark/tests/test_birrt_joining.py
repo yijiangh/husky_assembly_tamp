@@ -43,7 +43,7 @@ def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None
     poses, confs = core.plan_pose_birrt(
         robot=0, bar_body=0, obstacle_bodies=[], start_pose=START, goal_pose=GOAL, start_conf=start_conf,
         goal_conf=goal_conf, goal_sample_prob=1.0, position_res=0.01, rotation_res=0.025, random_seed=0,
-        max_iterations=4, max_attempts=1, enable_ik=True, ik_context=context, joint_collision_fn=collides,
+        max_iterations=4, max_attempts=options.pop("max_attempts", 1), enable_ik=True, ik_context=context, joint_collision_fn=collides,
         joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile, **options)
     return poses, confs, profile
 
@@ -95,9 +95,24 @@ def test_a_goal_given_as_poses_may_be_reached_a_whole_turn_away(monkeypatch):
     goal_conf[5] = 2.0 * np.pi
     poses, confs, profile = plan(monkeypatch, start_conf, goal_conf)
     assert poses is None and profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1
+    assert profile["outcome"] == "max_iterations" and "arrives_on" not in profile  # one arrival is not enough
     poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, goal_turns_free=True)
     assert poses is not None and np.allclose(confs[-1], joints_of(GOAL, -1))
     assert "stitch_goal_mismatch" not in profile["extend_stop_reasons"]
     # Another posture stays refused, whole turns or not.
     poses, confs, profile = plan(monkeypatch, start_conf, joints_of(GOAL, 1), goal_turns_free=True)
     assert poses is None and profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1
+
+
+def test_pinned_goal_joints_whole_turns_off_stop_the_search_with_the_joints_arrived_on(monkeypatch):
+    start_conf, goal_conf = joints_of(START, -1), joints_of(GOAL, -1)
+    goal_conf[5] = 2.0 * np.pi
+    # * Every attempt's one connection arrives a whole turn off: the search stops with the third of its ten.
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, max_attempts=10)
+    assert poses is None and profile["outcome"] == "goal_on_other_whole_turns"
+    assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == core.GOAL_WHOLE_TURN_MISSES
+    assert np.allclose(profile["arrives_on"], joints_of(GOAL, -1))
+    # Another posture at the goal pose is no whole turn off: that search runs on to its end.
+    poses, confs, profile = plan(monkeypatch, start_conf, joints_of(GOAL, 1), max_attempts=10)
+    assert poses is None and profile["outcome"] == "max_iterations" and "arrives_on" not in profile
+    assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 10

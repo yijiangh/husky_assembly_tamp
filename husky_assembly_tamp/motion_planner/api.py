@@ -1283,7 +1283,10 @@ def plan_constrained_dual_arm(
     ``info["start_near_limit"]``. A path to ``goal_ee_frames`` may end on the
     picked goal posture with joints whole turns away
     (``info["goal_whole_turns"]``); a path to ``goal_conf`` ends on exactly
-    those joints.
+    those joints, and when paths keep arriving on that posture whole turns
+    away the search stops early: ``failure_reason`` is
+    ``goal_on_other_whole_turns`` and ``info["path_arrives_on"]`` the joints
+    they arrive on.
 
     Exactly one of ``goal_conf`` (12-vec / Configuration) or
     ``goal_ee_frames`` (dict ``{'left': Frame, 'right': Frame}``) must be
@@ -1354,9 +1357,10 @@ def plan_constrained_dual_arm(
         info["strict_contacts"] = {"allowances_removed": len(removed)}
         known_goal = goal_conf if goal_conf is not None else (prm_options or {}).get("goal_turn_reference")
         # * The roadmap says itself when the goal was the problem; any other failure of it is not about the goal,
-        # * and neither is a refusal for the ends' IK solutions: that reason is kept.
+        # * and neither is a refusal for the ends' IK solutions or whole turns: those reasons are kept.
         reason = str(info.get("failure_reason") or "")
-        at_goal = (not reason.startswith(("prm_", "dense_check", "ends_on_different_ik_solutions"))
+        at_goal = (not reason.startswith(("prm_", "dense_check", "ends_on_different_ik_solutions",
+                                          "goal_on_other_whole_turns"))
                    or reason == "prm_goal_unholdable")
         if path is None and known_goal is not None and removed and at_goal:
             # Why the goal failed, when it did: is it only the mate's parts, which the state no longer lets touch?
@@ -1693,6 +1697,9 @@ def plan_constrained_dual_arm(
         info["path_poses"] = path_poses
         if path_poses is None:
             info["failure_reason"] = planner_profile.get("outcome", "rrt_failed")
+            if "arrives_on" in planner_profile:
+                # The pinned goal joints are whole turns off where paths arrive: the joints a caller can plan to.
+                info["path_arrives_on"] = planner_profile["arrives_on"]
             planner.set_robot_cell_state(start_state)
             return None, info
         if path_confs is not None and goal_conf is None:

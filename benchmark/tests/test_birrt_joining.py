@@ -8,6 +8,8 @@ Run with::
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
@@ -34,9 +36,10 @@ def fake_ik(spread=lambda x: 1.0):
     return solve
 
 
-def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None, **options):
-    """One search straight between the two poses (each tree always aims at the other's root)."""
-    monkeypatch.setattr(core, "solve_dual_arm_pose_ik", fake_ik(spread))
+def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None, ik=None, **options):
+    """One search straight between the two poses (each tree always aims at the other's root); ``ik`` replaces the
+    stand-in IK."""
+    monkeypatch.setattr(core, "solve_dual_arm_pose_ik", ik or fake_ik(spread))
     profile = {}
     context = dict.fromkeys(("robot", "arm_joints", "tool_link_left", "tool_link_right", "grasp_bar_from_left",
                              "grasp_bar_from_right"))
@@ -117,3 +120,25 @@ def test_pinned_goal_joints_whole_turns_off_stop_the_search_with_the_joints_arri
     poses, confs, profile = plan(monkeypatch, start_conf, joints_of(GOAL, 1), max_attempts=10)
     assert poses is None and profile["outcome"] == "max_iterations" and "arrives_on" not in profile
     assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 10
+
+
+def test_the_whole_turn_stop_counts_each_set_of_turns_on_its_own(monkeypatch):
+    # * Attempts alternate between arriving one whole turn under the goal's joint 5 and one over: the third arrival
+    # * on the same turns, the fifth in all, stops the search, with the joints of those turns.
+    turns = iter([0.0, 2.0] * 5)
+    attempt = {"turns": 0.0}
+    recorder = SimpleNamespace(reset=lambda: attempt.update(turns=next(turns)), add=lambda *args, **kwargs: None,
+                               export=lambda *args: None)
+
+    def solve(*, bar_pose, seed_conf, **_kwargs):
+        conf = fake_ik()(bar_pose=bar_pose, seed_conf=seed_conf)
+        conf[5] = attempt["turns"] * 2.0 * np.pi * float(bar_pose[0][0])  # 0 at the start, the turns at the goal
+        return conf
+
+    start_conf, goal_conf = joints_of(START, -1), joints_of(GOAL, -1)
+    goal_conf[5] = 2.0 * np.pi
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, max_attempts=10, ik=solve,
+                                 recorder=recorder)
+    assert poses is None and profile["outcome"] == "goal_on_other_whole_turns"
+    assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == 2 * core.GOAL_WHOLE_TURN_MISSES - 1
+    assert np.allclose(profile["arrives_on"], joints_of(GOAL, -1))

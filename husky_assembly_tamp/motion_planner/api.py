@@ -136,8 +136,10 @@ def _state_with_conf12(
 def _build_cfab_collision_fn(planner, template_state, joint_names_12):
     """Return a closure ``conf_12 -> bool`` (True == colliding).
 
-    Uses ``planner.check_collision`` on a clone of ``template_state`` per call,
-    so ACM, attached tools, and attached rigid bodies stay consistent.
+    Uses ``planner.check_collision`` on one clone of ``template_state`` whose
+    arm joints are written on every call (compas_fab copies the state it is
+    handed, so a copy per call here only cost time), so ACM, attached tools,
+    and attached rigid bodies stay consistent.
 
     The closure also carries ``explain(conf_12)``, which reruns the check with
     the full report on and returns the colliding parts by name. It is meant to
@@ -148,20 +150,25 @@ def _build_cfab_collision_fn(planner, template_state, joint_names_12):
 
     cc_opts = {"verbose": False}
     explain_opts = {"verbose": False, "full_report": True}
+    state = template_state.copy()
+
+    def _at(conf_12):
+        """The one state, at these joints."""
+        for name, value in zip(joint_names_12, conf_12):
+            state.robot_configuration[name] = float(value)
+        return state
 
     def _fn(conf_12, *_args, **_kw):
-        s = _state_with_conf12(template_state, conf_12, joint_names_12)
         try:
-            planner.check_collision(s, options=cc_opts)
+            planner.check_collision(_at(conf_12), options=cc_opts)
         except CollisionCheckError:
             return True
         return False
 
     def _explain(conf_12):
         """Name every pair of parts that collide at ``conf_12``."""
-        s = _state_with_conf12(template_state, conf_12, joint_names_12)
         try:
-            planner.check_collision(s, options=explain_opts)
+            planner.check_collision(_at(conf_12), options=explain_opts)
         except CollisionCheckError as exc:
             return collision_pair_names(getattr(exc, "collision_pairs", None),
                                         planner.client.robot_cell)

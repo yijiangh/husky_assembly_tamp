@@ -207,6 +207,10 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         "ik_solutions": info.get("ik_solutions"), "start_near_limit": info.get("start_near_limit"),
         "goal_conf": (info.get("context") or {}).get("goal_conf") or info.get("goal_conf"),
         "path_ends": None if confs is None else [[float(v) for v in confs[0]], [float(v) for v in confs[-1]]],
+        "goal_whole_turns": info.get("goal_whole_turns"), "goal_near_limit": info.get("goal_near_limit"),
+        "path_arrives_on": info.get("path_arrives_on"),
+        # The found path checked once more by compas_fab, and the steps dropped for moving its end.
+        "final_check": info.get("final_check"), "end_check": info.get("end_check"),
         # The time after the roadmap's answer: repair, smoothing, corner rounding.
         "post": {"smooth": _plain(info.get("smooth_profile")), "round": _plain(info.get("round_profile")),
                  "densify": _plain(info.get("densify_profile")),

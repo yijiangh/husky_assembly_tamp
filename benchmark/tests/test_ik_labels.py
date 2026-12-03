@@ -216,7 +216,8 @@ class RealEnds:
         left, right = (pp.pose_from_tform(ssik_inprocess.fk(arm, self.given[ssik_ik.ARM_SLICE[arm]])) for arm in ARMS)
         self.bar = left
         self.scene = {"robot": 0, "arm_joints": None, "tool_link_left": None, "tool_link_right": None,
-                      "grasp_bar_from_left": pp.unit_pose(), "grasp_bar_from_right": pp.multiply(pp.invert(left), right)}
+                      "grasp_bar_from_left": pp.unit_pose(),
+                      "grasp_bar_from_right": pp.multiply(pp.invert(left), right)}
 
     def pick(self, pinned: bool):
         planner = type("Planner", (), {"set_robot_cell_state": lambda self, state: None})()

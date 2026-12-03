@@ -111,7 +111,7 @@ def _conf12_from_target(target_configuration, joint_names_12: Sequence[str]) -> 
         return np.asarray(
             [float(target_configuration[n]) for n in joint_names_12], dtype=float,
         )
-    except (TypeError, KeyError):
+    except (TypeError, KeyError, IndexError):  # a list, a Configuration without the joints, an array
         arr = np.asarray(list(target_configuration), dtype=float)
         if arr.shape != (12,):
             raise ValueError(
@@ -452,10 +452,10 @@ def _on_roomiest_turns(conf12) -> np.ndarray:
     return conf
 
 
-def _start_near_limits(start_conf, joint_names_12) -> List[Dict[str, Any]]:
-    """The joints of a fixed start within ``START_LIMIT_WARN_RAD`` of a limit: name, value and room in degrees, and
+def _near_limits(conf12, joint_names_12) -> List[Dict[str, Any]]:
+    """The joints of a path's end within ``START_LIMIT_WARN_RAD`` of a limit: name, value and room in degrees, and
     whether a whole turn away the same posture has more room."""
-    start, roomiest, found = np.asarray(start_conf, dtype=float), _on_roomiest_turns(start_conf), []
+    start, roomiest, found = np.asarray(conf12, dtype=float), _on_roomiest_turns(conf12), []
     for arm, part in ssik_ik.ARM_SLICE.items():
         for near in ssik_ik.joints_near_limits(start[part], joint_limits(arm), START_LIMIT_WARN_RAD):
             index = part.start + near["index"]
@@ -1093,6 +1093,38 @@ def plan_free_dual_arm(
     return [np.asarray(q, dtype=float) for q in raw_path], info
 
 
+#: A step after the search may move the path's last joints this far (radians): solver noise, far under one step.
+END_TOLERANCE_RAD = 1e-3
+
+
+def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], after: Tuple[Any, Any],
+                      turns_free: bool) -> Tuple[Any, Any]:
+    """A path after a post-processing step, or the path before it when the step moved the end off the goal joints.
+
+    Args:
+        info (Dict[str, Any]): the plan's info; a dropped step is named in ``info["end_check"]["dropped"]`` and
+            ``info["path_poses"]`` set back.
+        step (str): the step's name, for the record.
+        before (Tuple[Any, Any]): the poses and joints handed to the step; their end is the one to keep.
+        after (Tuple[Any, Any]): the poses and joints the step returned.
+        turns_free (bool): whole turns between the two ends do not count as moved.
+
+    Returns:
+        Tuple[Any, Any]: ``after`` when its last joints are within ``END_TOLERANCE_RAD`` of ``before``'s, else
+        ``before``.
+    """
+    gap = np.asarray(after[1][-1], dtype=float) - np.asarray(before[1][-1], dtype=float)
+    if turns_free:
+        gap -= 2.0 * np.pi * np.round(gap / (2.0 * np.pi))
+    moved = float(np.max(np.abs(gap)))
+    check = info.setdefault("end_check", {"tolerance_rad": END_TOLERANCE_RAD, "dropped": []})
+    if moved <= END_TOLERANCE_RAD:
+        return after
+    check["dropped"].append({"step": step, "moved_rad": moved})
+    info["path_poses"] = before[0]
+    return before
+
+
 def _round_corners(info: Dict[str, Any], options: Dict[str, Any], path_poses, path_confs, post_scene,
                    joint_collision_fn, feature_points, position_res: float, rotation_res: float,
                    threshold) -> Tuple[Any, Any]:
@@ -1282,7 +1314,11 @@ def plan_constrained_dual_arm(
     changed, its joints within 5 degrees of a limit are reported as
     ``info["start_near_limit"]``. A path to ``goal_ee_frames`` may end on the
     picked goal posture with joints whole turns away
-    (``info["goal_whole_turns"]``); a path to ``goal_conf`` ends on exactly
+    (``info["goal_whole_turns"]``): ``info["goal_conf"]`` is always the
+    path's own last joints (``info["goal_near_limit"]`` those near a limit),
+    and with whole turns ``info["context"]["goal_conf"]`` follows it. A step
+    after the search that moves the path's end is dropped
+    (``info["end_check"]``). A path to ``goal_conf`` ends on exactly
     those joints, and when paths keep arriving on that posture whole turns
     away the search stops early: ``failure_reason`` is
     ``goal_on_other_whole_turns`` and ``info["path_arrives_on"]`` the joints
@@ -1601,7 +1637,7 @@ def plan_constrained_dual_arm(
             "same": ik_labels.same_solutions(start_conf, goal_conf_arr), "goal_repicked": False}
         if not derive_start:
             # The robot is where it is: a start at a joint limit is only reported.
-            info["start_near_limit"] = _start_near_limits(start_conf, joint_names_12)
+            info["start_near_limit"] = _near_limits(start_conf, joint_names_12)
     if derive_start:
         info["derived_start_conf"] = derive_info.get("derived_start_conf")
         for key in ("tracked", "context", "stage_times"):
@@ -1626,6 +1662,8 @@ def plan_constrained_dual_arm(
         post_ik_options = dict(ik_options or {})
         post_threshold = joint_continuity_threshold_rad
 
+    # Goal poses, not goal joints: the same posture with a joint a whole turn away is as good an end.
+    turns_free = goal_conf is None
     with pp.WorldSaver():
         # * The search checks with the fast check; the ends, the found path and everything after it (repair,
         # * smoothing, rounding, densifying) with compas_fab's.
@@ -1676,8 +1714,7 @@ def plan_constrained_dual_arm(
             ik_context=ik_context,
             joint_collision_fn=search_collision_fn,
             endpoint_collision_fn=joint_collision_fn,
-            # Goal poses, not goal joints: the same posture with a joint a whole turn away is as good an end.
-            goal_turns_free=goal_conf is None,
+            goal_turns_free=turns_free,
             feature_points=feature_points,
             position_res=position_res,
             rotation_res=rotation_res,
@@ -1702,10 +1739,6 @@ def plan_constrained_dual_arm(
                 info["path_arrives_on"] = planner_profile["arrives_on"]
             planner.set_robot_cell_state(start_state)
             return None, info
-        if path_confs is not None and goal_conf is None:
-            # Whole turns between where the path ends and the goal joints picked, joint by joint (mostly none).
-            turns = np.round((np.asarray(path_confs[-1], dtype=float) - goal_conf_arr) / (2.0 * np.pi))
-            info["goal_whole_turns"] = [int(turn) for turn in turns]
         if joint_collision_fn is not None and path_confs is not None:
             # * The found path, checked once more by compas_fab: the search's check is not the one the cell is
             # * judged by.
@@ -1749,8 +1782,11 @@ def plan_constrained_dual_arm(
                 return None, info
             path_confs = repaired
 
+        # ! Each step below solves joints again: one that moves the path's end off the goal joints is dropped
+        # ! (_unless_end_moved), so the path ends where the search ended it.
         if enable_smoothing and path_confs is not None:
             smooth_profile: Dict[str, Any] = {}
+            found = (path_poses, path_confs)
             path_poses, path_confs = smooth_dual_arm_pose_path(
                 path_poses=path_poses,
                 path_confs=path_confs,
@@ -1768,14 +1804,19 @@ def plan_constrained_dual_arm(
             )
             info["smooth_profile"] = smooth_profile
             info["path_poses"] = path_poses
+            path_poses, path_confs = _unless_end_moved(info, "smoothing", found, (path_poses, path_confs),
+                                                       turns_free)
 
         if round_corners is not None and path_confs is not None:
-            path_poses, path_confs = _round_corners(
+            found = (path_poses, path_confs)
+            path_poses, path_confs = _unless_end_moved(info, "round_corners", found, _round_corners(
                 info, round_corners, path_poses, path_confs, post_scene, joint_collision_fn, feature_points,
-                position_res, rotation_res, post_threshold)
+                position_res, rotation_res, post_threshold), turns_free)
         if densify_step != 0.0 and path_poses is not None and path_confs is not None:
-            path_poses, path_confs = _densify(info, path_poses, path_confs, post_scene, joint_collision_fn,
-                                              post_threshold, densify_step)
+            found = (path_poses, path_confs)
+            path_poses, path_confs = _unless_end_moved(info, "densify", found, _densify(
+                info, path_poses, path_confs, post_scene, joint_collision_fn, post_threshold, densify_step),
+                turns_free)
 
     # Restore: WorldSaver already rewound the pybullet world; this re-syncs
     # cfab's Python-side cache to start_state (the RRT's last collision check
@@ -1788,7 +1829,31 @@ def plan_constrained_dual_arm(
             return None, info
         info["failure_reason"] = "no_joint_path"
         return None, info
+    _record_path_end(info, path_confs[-1], goal_conf_arr, joint_names_12, turns_free)
     return [np.asarray(q, dtype=float) for q in path_confs], info
+
+
+def _record_path_end(info: Dict[str, Any], end, goal_conf_arr, joint_names_12, turns_free: bool) -> None:
+    """Record where a found path ends against the goal joints planned to.
+
+    - ``info["goal_conf"]``: the path's own last joints, for a caller that continues from the goal.
+    - ``info["goal_near_limit"]``: those within 5 degrees of a limit, as ``start_near_limit``.
+    - ``info["end_check"]["off_goal_rad"]``: the largest joint offset from the goal joints planned to.
+    - With ``turns_free``, ``info["goal_whole_turns"]``: the whole turns between the two, joint by joint (mostly
+      none); when there are any, ``info["context"]["goal_conf"]`` becomes the path's end too and the joints picked
+      move to ``goal_conf_picked``.
+    """
+    end, picked = np.asarray(end, dtype=float), np.asarray(goal_conf_arr, dtype=float)
+    turns = np.round((end - picked) / (2.0 * np.pi)) if turns_free else np.zeros(len(end))
+    info["goal_conf"] = [float(v) for v in end]
+    info.setdefault("end_check", {"tolerance_rad": END_TOLERANCE_RAD, "dropped": []})["off_goal_rad"] = float(
+        np.max(np.abs(end - picked - 2.0 * np.pi * turns)))
+    if ssik_ik.ik_backend() == "ssik":
+        info["goal_near_limit"] = _near_limits(end, joint_names_12)
+    if turns_free:
+        info["goal_whole_turns"] = [int(turn) for turn in turns]
+        if np.any(turns) and "context" in info:
+            info["context"].update(goal_conf=info["goal_conf"], goal_conf_picked=[float(v) for v in picked])
 
 
 def _plan_constrained_dual_arm_on_roadmap(

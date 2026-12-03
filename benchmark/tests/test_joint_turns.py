@@ -47,12 +47,12 @@ def test_a_fixed_start_at_a_limit_is_reported_with_the_roomier_turn():
     lower = joint_limits("right")[3][0]
     start[9] = lower + 1.0 * DEG  # the right arm's wrist_1, a degree inside its lower limit
     start[2] = joint_limits("left")[2][1] - 2.0 * DEG  # the left elbow: no other turn inside its limits
-    found = {entry["joint"]: entry for entry in api._start_near_limits(start, names)}
+    found = {entry["joint"]: entry for entry in api._near_limits(start, names)}
     assert set(found) == {"joint_2", "joint_9"}
     assert found["joint_9"]["room_deg"] == pytest.approx(1.0)
     assert found["joint_9"]["roomier_turn_deg"] == pytest.approx(np.degrees(start[9]) + 360.0)
     assert found["joint_2"]["roomier_turn_deg"] is None
-    assert api._start_near_limits(np.zeros(12), names) == []
+    assert api._near_limits(np.zeros(12), names) == []
     # The picked goal's turns: the wrist moves a whole turn, the rest stays.
     moved = api._on_roomiest_turns(start)
     assert moved[9] == pytest.approx(start[9] + 2.0 * np.pi)

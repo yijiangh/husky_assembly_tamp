@@ -43,7 +43,8 @@ def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None
     poses, confs = core.plan_pose_birrt(
         robot=0, bar_body=0, obstacle_bodies=[], start_pose=START, goal_pose=GOAL, start_conf=start_conf,
         goal_conf=goal_conf, goal_sample_prob=1.0, position_res=0.01, rotation_res=0.025, random_seed=0,
-        max_iterations=4, max_attempts=options.pop("max_attempts", 1), enable_ik=True, ik_context=context, joint_collision_fn=collides,
+        max_iterations=4, max_attempts=options.pop("max_attempts", 1), enable_ik=True, ik_context=context,
+        joint_collision_fn=collides,
         joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile, **options)
     return poses, confs, profile
 

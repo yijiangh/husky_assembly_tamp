@@ -51,6 +51,7 @@ from pybullet_planning.motion_planners.rrt import TreeNode, configs
 # * This package (husky_assembly_tamp) — data paths + shared helpers
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 from husky_assembly_tamp.motion_planner import ssik_ik
+from husky_assembly_tamp.motion_planner.holding_prm.holding import continuous_poses
 from husky_assembly_tamp.utils.params import DATA_DIR
 from husky_assembly_tamp.utils.util import calculate_pose_error, normalize_angles, setup_logger
 
@@ -453,6 +454,30 @@ def pose_to_feature_vec(pose: PoseLike, feature_points: Sequence[np.ndarray]) ->
     return np.concatenate(pts, axis=0)
 
 
+def interpolate_bar_poses(pose_from: PoseLike, pose_to: PoseLike, position_res: float,
+                          rotation_res: float) -> List[PoseLike]:
+    """The bar poses from one pose to another along the short arc, whatever the two quaternions' signs.
+
+    ! Use this instead of ``pp.interpolate_poses``: that counts its steps from the quaternions as numbers, so a
+    ! flipped sign cuts a short turn into up to pi / ``rotation_res`` steps.
+
+    Args:
+        pose_from (PoseLike): the first pose, ``((x, y, z), (qx, qy, qz, qw))``.
+        pose_to (PoseLike): the last pose.
+        position_res (float): the largest position step, metres.
+        rotation_res (float): the largest rotation step, as pybullet_planning measures it: HALF the angle turned,
+            radians (``pp.quat_angle_between``).
+
+    Returns:
+        List[PoseLike]: the poses, both ends included; the last is ``pose_to``, its quaternion's sign on
+        ``pose_from``'s side.
+    """
+    if float(np.dot(pose_from[1], pose_to[1])) < 0.0:
+        pose_to = tuple(continuous_poses([pose_from, pose_to])[1])
+    return list(pp.interpolate_poses(pose_from, pose_to, pos_step_size=max(position_res, 1e-6),
+                                     ori_step_size=max(rotation_res, 1e-6)))
+
+
 def pose_distance(pose1: PoseLike, pose2: PoseLike, dist_metric: str, feature_points: Sequence[np.ndarray]) -> float:
     """Distance between two bar poses under the chosen metric.
 
@@ -476,7 +501,9 @@ def pose_distance(pose1: PoseLike, pose2: PoseLike, dist_metric: str, feature_po
         if vec1 is not None and vec2 is not None:
             return float(np.linalg.norm(vec2 - vec1))
     dx = pos2 - pos1
+    # Half the angle turned, whatever the quaternions' signs.
     rot_dist = pp.quat_angle_between(quat1, quat2)
+    rot_dist = min(rot_dist, np.pi - rot_dist)
     return float(np.linalg.norm(np.array([dx[0], dx[1], dx[2], rot_dist], dtype=float)))
 
 
@@ -2183,14 +2210,7 @@ def track_direct_path(
     track: List[Tuple[PoseLike, np.ndarray]] = [
         (world_from_bar_from, np.asarray(conf_from, dtype=float))
     ]
-    for pose in list(
-        pp.interpolate_poses(
-            world_from_bar_from,
-            world_from_bar_to,
-            pos_step_size=position_res,
-            ori_step_size=rotation_res,
-        )
-    )[1:]:
+    for pose in interpolate_bar_poses(world_from_bar_from, world_from_bar_to, position_res, rotation_res)[1:]:
         next_conf = solve_dual_arm_pose_ik(
             robot=robot,
             arm_joints=arm_joints,
@@ -2457,8 +2477,7 @@ def derive_constrained_start_tracked(
             ``track_direct_path``'s ``break_out`` (an IK miss means the pose is out of reach, a branch flip that it
             is reachable but not continuously from the goal), None when it did not.
         """
-        n_total = len(list(pp.interpolate_poses(world_from_bar_goal, world_from_bar_home,
-                                                pos_step_size=pos_step, ori_step_size=rot_step)))
+        n_total = len(interpolate_bar_poses(world_from_bar_goal, world_from_bar_home, pos_step, rot_step))
         break_info: Dict[str, Any] = {}
         track, track_ok = track_direct_path(
             robot=robot,
@@ -2810,14 +2829,7 @@ def extend_toward(
     rejected_conf: Optional[FullConf] = None
 
     # Discretize the SE(3) segment source -> target into waypoints. Skip index 0 (== source).
-    for pose in list(
-        pp.interpolate_poses(
-            source.config,
-            target_pose,
-            pos_step_size=max(position_res, 1e-6),
-            ori_step_size=max(rotation_res, 1e-6),
-        )
-    )[1:]:
+    for pose in interpolate_bar_poses(source.config, target_pose, position_res, rotation_res)[1:]:
         next_conf = None
         if enable_ik:
             # --- Stage 2/3: solve dual-arm IK at this pose, seeded by previous step's conf

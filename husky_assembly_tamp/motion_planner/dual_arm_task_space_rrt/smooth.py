@@ -6,7 +6,6 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-import pybullet_planning as pp
 
 from .core import (
     DEFAULT_USE_ANGLE_NORMALIZATION,
@@ -15,6 +14,7 @@ from .core import (
     _pose_path_cost,
     _pose_path_inflection_indices,
     get_bar_feature_points,
+    interpolate_bar_poses,
     reconstruct_joint_path_for_pose_path,
     repair_joint_path,
 )
@@ -63,14 +63,7 @@ def smooth_dual_arm_pose_path(
         jj = int(rng.integers(ii + 2, len(inflection_indices)))
         i = int(inflection_indices[ii])
         j = int(inflection_indices[jj])
-        shortcut = list(
-            pp.interpolate_poses(
-                current_poses[i],
-                current_poses[j],
-                pos_step_size=max(position_res, 1e-6),
-                ori_step_size=max(rotation_res, 1e-6),
-            )
-        )
+        shortcut = interpolate_bar_poses(current_poses[i], current_poses[j], position_res, rotation_res)
         candidate_poses = list(current_poses[:i]) + shortcut + list(current_poses[j + 1 :])
         new_cost = _pose_path_cost(candidate_poses, dist_metric, feature_points)
         if (current_cost - new_cost) <= min_cost_improvement:

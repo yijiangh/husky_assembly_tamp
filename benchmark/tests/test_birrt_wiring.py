@@ -173,6 +173,23 @@ def test_a_dropped_step_says_so_in_its_own_report(monkeypatch):
     assert "dropped" not in info["smooth_profile"] and "dropped" not in info["densify_profile"]
 
 
+def test_a_path_off_pinned_goal_joints_is_flagged_not_failed(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    off = wiring.picked.copy()
+    off[2] += 0.01
+    wiring.found = path_between(wiring.start, off)
+    confs, info = wiring.plan(pinned=True)
+    assert confs is not None and info["end_check"]["off_goal_rad"] == pytest.approx(0.01)
+    assert info["end_check"]["off_pinned_goal"] is True
+    # Within the tolerance, or a goal given as poses: no flag.
+    off[2] = wiring.picked[2] + 1e-4
+    wiring.found = path_between(wiring.start, off)
+    assert "off_pinned_goal" not in wiring.plan(pinned=True)[1]["end_check"]
+    off[2] = wiring.picked[2] + 0.01
+    wiring.found = path_between(wiring.start, off)
+    assert "off_pinned_goal" not in wiring.plan(pinned=False)[1]["end_check"]
+
+
 def test_a_smoothing_that_ends_a_whole_turn_away_is_kept_only_for_a_goal_given_as_poses(monkeypatch):
     wiring = Wiring(monkeypatch)
     turned = wiring.picked.copy()

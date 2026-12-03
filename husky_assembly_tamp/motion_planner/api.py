@@ -1328,8 +1328,9 @@ def plan_constrained_dual_arm(
     path's own last joints (``info["goal_near_limit"]`` those near a limit),
     and with whole turns ``info["context"]["goal_conf"]`` follows it. A step
     after the search that moves the path's end is dropped
-    (``info["end_check"]``). A path to ``goal_conf`` ends on exactly
-    those joints, and when paths keep arriving on that posture whole turns
+    (``info["end_check"]``). A path to ``goal_conf`` ends within
+    ``END_TOLERANCE_RAD`` of those joints, else ``info["end_check"]["off_pinned_goal"]``
+    is set; when paths keep arriving on that posture whole turns
     away the search stops early: ``failure_reason`` is
     ``goal_on_other_whole_turns`` and ``info["path_arrives_on"]`` the joints
     they arrive on.
@@ -1849,7 +1850,9 @@ def _record_path_end(info: Dict[str, Any], end, goal_conf_arr, joint_names_12, t
 
     - ``info["goal_conf"]``: the path's own last joints, for a caller that continues from the goal.
     - ``info["goal_near_limit"]``: those within 5 degrees of a limit, as ``start_near_limit``.
-    - ``info["end_check"]["off_goal_rad"]``: the largest joint offset from the goal joints planned to.
+    - ``info["end_check"]["off_goal_rad"]``: the largest joint offset from the goal joints planned to; without
+      ``turns_free`` (the caller gave the goal joints), ``off_pinned_goal`` is True when it is over
+      ``END_TOLERANCE_RAD``.
     - With ``turns_free``, ``info["goal_whole_turns"]``: the whole turns between the two, joint by joint (mostly
       none); when there are any, ``info["context"]["goal_conf"]`` becomes the path's end too and the joints picked
       move to ``goal_conf_picked``.
@@ -1857,8 +1860,10 @@ def _record_path_end(info: Dict[str, Any], end, goal_conf_arr, joint_names_12, t
     end, picked = np.asarray(end, dtype=float), np.asarray(goal_conf_arr, dtype=float)
     turns = np.round((end - picked) / (2.0 * np.pi)) if turns_free else np.zeros(len(end))
     info["goal_conf"] = [float(v) for v in end]
-    info.setdefault("end_check", {"tolerance_rad": END_TOLERANCE_RAD, "dropped": []})["off_goal_rad"] = float(
-        np.max(np.abs(end - picked - 2.0 * np.pi * turns)))
+    check = info.setdefault("end_check", {"tolerance_rad": END_TOLERANCE_RAD, "dropped": []})
+    check["off_goal_rad"] = float(np.max(np.abs(end - picked - 2.0 * np.pi * turns)))
+    if not turns_free and check["off_goal_rad"] > END_TOLERANCE_RAD:
+        check["off_pinned_goal"] = True
     if ssik_ik.ik_backend() == "ssik":
         info["goal_near_limit"] = _near_limits(end, joint_names_12)
     if turns_free:

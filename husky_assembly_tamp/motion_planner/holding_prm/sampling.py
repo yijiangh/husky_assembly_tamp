@@ -51,7 +51,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     rebranch12,
     tool_target_from_bar,
 )
-from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, rebranch_toward_seed
+from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, WARM_SIGMA_MIN, WARM_STEP_RAD, rebranch_toward_seed
 
 
 # * A node that came out of inverse kinematics must hold the bar to this
@@ -64,12 +64,6 @@ HOLDING_CHECK_ROT_RAD = 1e-4
 # ! New modes go at the END: sample_chunk lists the active modes in this order,
 # ! and reordering would change which nodes an old seed produces.
 SAMPLING_MODES = ("anchor_box", "anchor_gauss", "anchor_line", "global_box", "path_tube")
-
-# * A step of a path trusts Newton from the step before (:func:`arm_branches_near`) only this far from a straight
-# * elbow or wrist, where two branches may lie close (smallest singular value of the arm's Jacobian at both ends of
-# * the step; ties on real roadmaps sat under 0.02), and only for joint moves up to WARM_STEP_RAD.
-WARM_SIGMA_MIN = 0.03
-WARM_STEP_RAD = 0.1
 
 
 # -----------------------------------------------------------------------------

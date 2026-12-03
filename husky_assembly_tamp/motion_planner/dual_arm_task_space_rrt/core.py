@@ -1186,7 +1186,9 @@ def _solve_dual_arm_pose_ik_ssik(
             FK gate. Keys: ``artifact_set`` (which solver set answers, see
             ``keyframe.config.SSIK_ARTIFACT_SETS``), ``fk_pos_tolerance`` and
             ``fk_ori_tolerance`` (the FK gate against the PyBullet robot; a
-            nominal-geometry solver needs a few mm of slack here).
+            nominal-geometry solver needs a few mm of slack here), and
+            ``warm_start`` (the search's own: each arm first tries Newton
+            from the seed, ``ssik_ik.ssik_arm_step``).
 
     Returns:
         Optional[FullConf]: a validated 12-DOF configuration, or ``None`` when
@@ -1202,6 +1204,13 @@ def _solve_dual_arm_pose_ik_ssik(
     }
     for arm in ("left", "right"):
         arm_slice = ssik_ik.ARM_SLICE[arm]
+        # * A small step from the seed: Newton from it gives the nearest branch ~4x faster, when that is safe.
+        warm = None
+        if options.get("warm_start"):
+            warm = ssik_ik.ssik_arm_step(robot, arm, targets[arm], seed[arm_slice], artifact_set=artifact_set)
+        if warm is not None:
+            conf[arm_slice] = warm
+            continue
         # All branches come back sorted nearest-to-seed; take the closest one.
         # ! allow_rescue=False: this runs per RRT waypoint, so an unreachable
         # ! pose must fail fast (~1 ms) instead of burning ~40 ms on ssik's
@@ -2884,8 +2893,9 @@ def extend_toward(
                               "pairs": _explain_collision(joint_collision_fn, next_conf)}
                 break
 
-        # Stage 1 (or always-on belt-and-braces): floating bar collision against obstacles.
-        if collision_fn(pose):
+        # Stage 1: floating bar collision against obstacles. With the joint check above the bar was already
+        # checked where the arms hold it, so it is not checked again alone.
+        if (next_conf is None or joint_collision_fn is None) and collision_fn(pose):
             reached = False
             stop_reason = "collision"
             rejected_pose, rejected_conf = pose, next_conf
@@ -3628,9 +3638,14 @@ def plan_pose_birrt(
     use_draw: bool = True,
     debug_tree_out: Optional[Dict] = None,
     recorder: Optional[SearchRecorder] = None,
+    endpoint_collision_fn: Optional[Callable[[FullConf], bool]] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[Optional[List[PoseLike]], Optional[List[FullConf]]]:
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
+
+    ``endpoint_collision_fn`` is asked about the start and the goal joints as
+    well as ``joint_collision_fn``: a fast search check does not see two
+    standing bodies that touch, the full check does.
 
     Grows two trees: T_a rooted at start_pose, T_b rooted at goal_pose. Each
     iteration extends one tree toward a random sample, then tries to connect
@@ -3668,10 +3683,11 @@ def plan_pose_birrt(
     if joint_collision_fn is not None:
         if start_conf is None or goal_conf is None:
             raise ValueError("Collision-aware planning requires both start_conf and goal_conf.")
-        if joint_collision_fn(start_conf):
+        end_checks = [check for check in (endpoint_collision_fn, joint_collision_fn) if check is not None]
+        if any(check(start_conf) for check in end_checks):
             logger.warning("Start configuration is in collision.")
             return _give_up("start_in_collision")
-        if joint_collision_fn(goal_conf):
+        if any(check(goal_conf) for check in end_checks):
             logger.warning("Goal configuration is in collision.")
             return _give_up("goal_in_collision")
     else:

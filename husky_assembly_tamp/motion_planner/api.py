@@ -171,6 +171,25 @@ def _build_cfab_collision_fn(planner, template_state, joint_names_12):
     return _fn
 
 
+def _search_collision_fn(planner, template_state, joint_names_12):
+    """``_build_cfab_collision_fn``'s check for the search, ~17x faster: the core's SearchCheck
+    (``holding_prm.sampling.fast_collision_fn``).
+
+    - It also checks each gripper against the other tools, and does not see two standing bodies that touch.
+    - ``explain`` names the pairs by compas_fab's check.
+    - ! Any compas_fab check in between makes its next call place the whole world again: do not mix them in a loop.
+    """
+    from .holding_prm.sampling import fast_collision_fn
+
+    check = fast_collision_fn(planner, template_state, joint_names_12)
+
+    def _fn(conf_12, *_args, **_kw):
+        return check(conf_12)
+
+    _fn.explain = _build_cfab_collision_fn(planner, template_state, joint_names_12).explain
+    return _fn
+
+
 def _collect_obstacle_puids(planner, *, exclude=()) -> List[int]:
     """Return a flat list of pybullet body ids for all rigid bodies in the
     cell except those listed in ``exclude``.
@@ -1528,12 +1547,16 @@ def plan_constrained_dual_arm(
         post_threshold = joint_continuity_threshold_rad
 
     with pp.WorldSaver():
-        joint_collision_fn = None
+        # * The search checks with the fast check; the ends, the found path and everything after it (repair,
+        # * smoothing, rounding, densifying) with compas_fab's.
+        joint_collision_fn = search_collision_fn = None
         if enforce_collision:
             joint_collision_fn = _build_cfab_collision_fn(
                 planner, start_state, joint_names_12,
             )
+            search_collision_fn = _search_collision_fn(planner, start_state, joint_names_12)
             info["joint_collision_backend"] = "cfab"
+            info["search_collision_backend"] = "search_check"
 
         ik_context = None
         if enable_ik:
@@ -1544,8 +1567,9 @@ def plan_constrained_dual_arm(
                 "tool_link_right": tool_link_right,
                 "grasp_bar_from_left": grasp_bar_from_left,
                 "grasp_bar_from_right": grasp_bar_from_right,
-                # Experiment knobs for every IK the search makes (None = production).
-                "ik_options": ik_options,
+                # Experiment knobs for every IK the search makes, and its warm start: a waypoint is a small step
+                # from the one before. The solves after the search (post_ik_options) stay as they were.
+                "ik_options": {**(ik_options or {}), "warm_start": True},
             }
         planner_profile: Dict[str, Any] = {}
         # * Bidirectional connect is now the default: it handles narrow-passage
@@ -1570,7 +1594,8 @@ def plan_constrained_dual_arm(
             enable_collision=enforce_collision,
             enable_ik=enable_ik,
             ik_context=ik_context,
-            joint_collision_fn=joint_collision_fn,
+            joint_collision_fn=search_collision_fn,
+            endpoint_collision_fn=joint_collision_fn,
             feature_points=feature_points,
             position_res=position_res,
             rotation_res=rotation_res,
@@ -1592,6 +1617,18 @@ def plan_constrained_dual_arm(
             info["failure_reason"] = planner_profile.get("outcome", "rrt_failed")
             planner.set_robot_cell_state(start_state)
             return None, info
+        if joint_collision_fn is not None and path_confs is not None:
+            # * The found path, checked once more by compas_fab: the search's check is not the one the cell is
+            # * judged by.
+            check_start = perf_counter()
+            hit = next((index for index, conf in enumerate(path_confs) if joint_collision_fn(conf)), None)
+            info["final_check"] = {"ok": hit is None, "n_waypoints": len(path_confs),
+                                   "wall_s": perf_counter() - check_start}
+            if hit is not None:
+                info["final_check"].update(waypoint=hit, pairs=joint_collision_fn.explain(path_confs[hit]))
+                info["failure_reason"] = "search_path_collision"
+                planner.set_robot_cell_state(start_state)
+                return None, info
 
         # The scene every re-solve after the search works in: the same robot
         # and grasps, the post-search solver settings (see above).

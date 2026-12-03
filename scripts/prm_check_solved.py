@@ -63,7 +63,6 @@ ensure_sibling_packages()
 import numpy as np  # noqa: E402
 import pybullet  # noqa: E402
 import pybullet_planning as pp  # noqa: E402
-from pybullet_planning import interpolate_poses  # noqa: E402
 
 from husky_assembly_tamp.benchmark.process_export import (  # noqa: E402
     carry_scene,
@@ -93,6 +92,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (  # noqa: E4
 )
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.core import (  # noqa: E402
     DEFAULT_JOINT_CONTINUITY_THRESHOLD_RAD,
+    interpolate_bar_poses,
     repair_joint_path,
 )
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.path_validation import (  # noqa: E402
@@ -131,7 +131,7 @@ def fine_poses(poses: Sequence[Any], position_res: float, rotation_res: float) -
     """
     out = [poses[0]]
     for a, b in zip(poses[:-1], poses[1:]):
-        steps = list(interpolate_poses(a, b, pos_step_size=position_res, ori_step_size=rotation_res))
+        steps = interpolate_bar_poses(a, b, position_res, rotation_res)
         out.extend(steps[1:])
     return out
 

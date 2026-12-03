@@ -67,7 +67,6 @@ from husky_assembly_tamp.motion_planner.holding_prm.roadmap import (
     evaluate_edge,
 )
 from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
-    WARM_SIGMA_MIN,
     SamplerConfig,
     WorkerTools,
     arm_branches,
@@ -99,6 +98,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.seed import adapt_seed, near
 from husky_assembly_tamp.motion_planner.holding_prm.store import read_json, write_json_atomic
 from husky_assembly_tamp.motion_planner.holding_prm.tracking import TrackSettings, track_edge, walk_to_pose
 from husky_assembly_tamp.motion_planner.holding_prm.parallel import WorkerPool
+from husky_assembly_tamp.motion_planner.ssik_ik import WARM_SIGMA_MIN
 from husky_assembly_tamp.motion_planner.holding_prm.walk_in import (
     WalkSettings,
     add_chains,

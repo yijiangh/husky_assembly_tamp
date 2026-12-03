@@ -39,11 +39,11 @@ BRIDGE_LOG_DIR = os.path.join(PLANNER_LOG_DIR, "prm_bridge")
 planner_util.LOG_DIR = BRIDGE_LOG_DIR
 
 import numpy as np  # noqa: E402
-from pybullet_planning import interpolate_poses  # noqa: E402
 
 from husky_assembly_tamp.benchmark.scene import load_trimmed_problem, open_scene, quiet_planner_logging  # noqa: E402
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.core import (  # noqa: E402
     DEFAULT_JOINT_CONTINUITY_THRESHOLD_RAD,
+    interpolate_bar_poses,
     repair_joint_path,
 )
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.seeded import as_pose, plan_seeded_birrt  # noqa: E402
@@ -119,8 +119,7 @@ def densify(bar_poses: Sequence[Sequence[Sequence[float]]], position_res: float,
     """
     poses = [tuple(map(tuple, bar_poses[0]))]
     for a, b in zip(bar_poses[:-1], bar_poses[1:]):
-        steps = list(interpolate_poses(tuple(map(tuple, a)), tuple(map(tuple, b)),
-                                       pos_step_size=position_res, ori_step_size=rotation_res))
+        steps = interpolate_bar_poses(tuple(map(tuple, a)), tuple(map(tuple, b)), position_res, rotation_res)
         poses.extend(steps[1:])
     return poses
 

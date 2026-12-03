@@ -38,7 +38,7 @@ from compas_fab.backends import CollisionCheckError, PyBulletPlanner
 from compas_fab.robots import RobotCellState
 from scaffolding_assembly_core.mirrors.compas_fab import SearchCheck
 
-from husky_assembly_tamp.keyframe.ssik_inprocess import solve, track
+from husky_assembly_tamp.keyframe.ssik_inprocess import solve
 from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     ARMS,
     OTHER_ARM,
@@ -51,7 +51,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (
     rebranch12,
     tool_target_from_bar,
 )
-from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, WARM_SIGMA_MIN, WARM_STEP_RAD, rebranch_toward_seed
+from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, newton_step, rebranch_toward_seed
 
 
 # * A node that came out of inverse kinematics must hold the bar to this
@@ -526,9 +526,8 @@ def arm_branches_near(model: HoldingModel, arm: str, world_from_tool: np.ndarray
                       counters: Dict[str, float]) -> List[np.ndarray]:
     """:func:`arm_branches` for one step of a path, ~4x faster: Newton from the step before when that is safe.
 
-    Safe means away from a straight elbow or wrist (``WARM_SIGMA_MIN``), a joint move up to ``WARM_STEP_RAD`` and
-    inside the joint limits; then no other branch lies near, and the list is that one solution. Else every branch,
-    nearest first, without ssik's rescue.
+    Safe as ``ssik_ik.newton_step`` judges it: the list is then that one solution. Else every branch, nearest first,
+    without ssik's rescue.
 
     Args:
         model (HoldingModel): the holding model (arm bases, limits).
@@ -542,10 +541,8 @@ def arm_branches_near(model: HoldingModel, arm: str, world_from_tool: np.ndarray
     """
     start = perf_counter()
     seed = np.asarray(seed6, dtype=float)
-    limits = model.limits[arm]
-    q, sigma = track(arm, invert_transform(model.world_from_base[arm]) @ world_from_tool, seed)
-    if (q is not None and sigma >= WARM_SIGMA_MIN and np.max(np.abs(q - seed)) <= WARM_STEP_RAD
-            and np.all(q >= limits[:, 0]) and np.all(q <= limits[:, 1])):
+    q = newton_step(arm, invert_transform(model.world_from_base[arm]) @ world_from_tool, seed, model.limits[arm])
+    if q is not None:
         for key in ("ik_calls", "ik_warm", "ik_reachable", "ik_branches"):
             count(counters, key)
         count(counters, "seconds_ik", perf_counter() - start)

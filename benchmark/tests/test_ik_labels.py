@@ -32,13 +32,12 @@ def with_signs(arm: str, q6, signs: str) -> np.ndarray:
 @pytest.mark.parametrize("arm", ARMS)
 def test_the_solutions_at_a_pose_carry_different_labels_and_the_jacobian_agrees(arm):
     rng = np.random.default_rng(3)
-    module = ssik_inprocess._get_module(arm)
     ratios = []
     for _ in range(20):
         found = solutions(arm, rng.uniform(-2.0, 2.0, 6))
         labels = [ik_labels.arm_label(arm, q) for q in found]
         assert len(found) >= 2 and len({label.signs for label in labels}) == len(found)
-        ratios += [np.linalg.det(ssik_inprocess.spatial_jacobian(module, q)) / np.prod(label.measures)
+        ratios += [np.linalg.det(ssik_inprocess.jacobian(arm, q)) / np.prod(label.measures)
                    for q, label in zip(found, labels) if abs(np.prod(label.measures)) > 1e-3]
     # The determinant is one constant times the three measures (nearly: the calibrated arm is not an ideal UR).
     assert 0.1 < min(ratios) and max(ratios) < 0.25

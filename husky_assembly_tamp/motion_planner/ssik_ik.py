@@ -60,6 +60,9 @@ ARM_SLICE: Dict[str, slice] = {
 WARM_SIGMA_MIN = 0.03
 WARM_STEP_RAD = 0.1
 
+#: Where the elbow and the wrist_2 joint sit among an arm's six: the two whose half turn is part of an IK solution.
+ELBOW, WRIST_2 = 2, 4
+
 # (robot body id, arm) pairs whose joint order has already been checked against the artifacts.
 _JOINT_ORDER_CHECKED: set = set()
 
@@ -186,14 +189,38 @@ def joints_near_limits(q: Sequence[float], limits: Sequence, within: float) -> L
             for i, (value, (lo, hi)) in enumerate(zip(q, limits)) if min(value - lo, hi - value) < within]
 
 
+def newton_step(arm: str, base_from_tool: np.ndarray, seed6: Sequence[float], limits: Sequence,
+                artifact_set: Optional[str] = None) -> Optional[np.ndarray]:
+    """The arm's solution a small step from ``seed6``, by Newton from it, or None when that is not safe.
+
+    Safe means Newton closes, away from a straight elbow or wrist (``WARM_SIGMA_MIN``), a joint move up to
+    ``WARM_STEP_RAD`` and inside ``limits``; then no other branch lies near.
+
+    Args:
+        arm (str): "left" or "right".
+        base_from_tool (np.ndarray): the 4x4 tool0 target in the arm's base-link frame.
+        seed6 (Sequence[float]): the arm's 6 joint values at the step before.
+        limits (Sequence): per-joint ``(lower, upper)`` bounds.
+        artifact_set (Optional[str]): which solver set answers (``None`` = the calibrated one).
+
+    Returns:
+        Optional[np.ndarray]: the 6 joints, or None.
+    """
+    seed, limits = np.asarray(seed6, dtype=float), np.asarray(limits, dtype=float)
+    q, sigma = ssik_inprocess.track(arm, base_from_tool, seed, artifact_set=artifact_set)
+    if q is None or sigma < WARM_SIGMA_MIN or np.max(np.abs(q - seed)) > WARM_STEP_RAD:
+        return None
+    if np.any(q < limits[:, 0]) or np.any(q > limits[:, 1]):
+        return None
+    return q
+
+
 def ssik_arm_step(robot: int, arm: str, world_tool_pose, seed6: Sequence[float],
                   artifact_set: Optional[str] = None) -> Optional[np.ndarray]:
-    """The arm's solution a small step from ``seed6``, by Newton from it: the nearest branch
+    """:func:`newton_step` for a world target, on the seed's IK solution: the nearest branch
     :func:`ssik_arm_branches` would return first, ~4x faster.
 
-    ! None when that is not safe (Newton does not close, near a straight elbow or wrist, a joint move over
-    ! ``WARM_STEP_RAD``, the elbow or wrist_2 leaving its half turn, outside the limits): ask
-    ! :func:`ssik_arm_branches` then.
+    ! None when that is not safe, or the elbow or wrist_2 leaves its half turn: ask :func:`ssik_arm_branches` then.
 
     Args:
         robot (int): PyBullet body id.
@@ -207,14 +234,10 @@ def ssik_arm_step(robot: int, arm: str, world_tool_pose, seed6: Sequence[float],
     """
     verify_ssik_joint_order(robot, (arm,), artifact_set=artifact_set)
     seed = np.asarray(seed6, dtype=float)
-    q, sigma = ssik_inprocess.track(arm, target_in_arm_base(robot, arm, world_tool_pose), seed,
-                                    artifact_set=artifact_set)
-    if q is None or sigma < WARM_SIGMA_MIN or np.max(np.abs(q - seed)) > WARM_STEP_RAD:
-        return None
-    # The same IK solution as the seed: the elbow (joint 2) and wrist_2 (joint 4) keep the sign of their sine.
-    if np.any(np.floor(q[[2, 4]] / np.pi) != np.floor(seed[[2, 4]] / np.pi)):
-        return None
-    if any(not lo <= value <= hi for value, (lo, hi) in zip(q, ssik_inprocess.joint_limits(arm, artifact_set))):
+    q = newton_step(arm, target_in_arm_base(robot, arm, world_tool_pose), seed,
+                    ssik_inprocess.joint_limits(arm, artifact_set), artifact_set)
+    # The same IK solution as the seed: the elbow and wrist_2 keep the sign of their sine.
+    if q is None or np.any(np.floor(q[[ELBOW, WRIST_2]] / np.pi) != np.floor(seed[[ELBOW, WRIST_2]] / np.pi)):
         return None
     return q
 

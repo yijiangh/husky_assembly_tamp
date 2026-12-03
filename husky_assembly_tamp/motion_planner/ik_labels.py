@@ -19,9 +19,7 @@ from typing import Any, Dict, Optional, Sequence, Tuple
 import numpy as np
 
 from husky_assembly_tamp.keyframe import ssik_inprocess
-from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE
-
-ELBOW, WRIST_2 = 2, 4  # where the two joints sit among an arm's six
+from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, ELBOW, WRIST_2
 
 
 @dataclass(frozen=True)
@@ -60,7 +58,7 @@ def arm_label(arm: str, q6: Sequence[float], artifact_set: Optional[str] = None)
     """
     q = np.asarray(q6, dtype=float)
     # * Each column of the Jacobian is a joint's axis line: (a point on it x its direction, its direction).
-    jacobian = ssik_inprocess.spatial_jacobian(ssik_inprocess._get_module(arm, artifact_set), q)
+    jacobian = ssik_inprocess.jacobian(arm, q, artifact_set)
     moments, axes = jacobian[:3].T, jacobian[3:].T
     points = np.cross(axes, moments)
     (p1, z1), z2, (p5, z5), (p6, z6) = (points[0], axes[0]), axes[1], (points[4], axes[4]), (points[5], axes[5])

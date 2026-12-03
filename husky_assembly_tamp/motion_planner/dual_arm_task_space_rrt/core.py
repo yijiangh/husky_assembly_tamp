@@ -51,7 +51,6 @@ from pybullet_planning.motion_planners.rrt import TreeNode, configs
 # * This package (husky_assembly_tamp) — data paths + shared helpers
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 from husky_assembly_tamp.motion_planner import ssik_ik
-from husky_assembly_tamp.motion_planner.holding_prm.holding import continuous_poses
 from husky_assembly_tamp.utils.params import DATA_DIR
 from husky_assembly_tamp.utils.util import calculate_pose_error, normalize_angles, setup_logger
 
@@ -469,11 +468,11 @@ def interpolate_bar_poses(pose_from: PoseLike, pose_to: PoseLike, position_res: 
             radians (``pp.quat_angle_between``).
 
     Returns:
-        List[PoseLike]: the poses, both ends included; the last is ``pose_to``, its quaternion's sign on
-        ``pose_from``'s side.
+        List[PoseLike]: the poses, both ends included; the last is ``pose_to`` itself, or the same pose with its
+        quaternion (a tuple) on ``pose_from``'s side.
     """
     if float(np.dot(pose_from[1], pose_to[1])) < 0.0:
-        pose_to = tuple(continuous_poses([pose_from, pose_to])[1])
+        pose_to = (pose_to[0], tuple(-float(v) for v in pose_to[1]))
     return list(pp.interpolate_poses(pose_from, pose_to, pos_step_size=max(position_res, 1e-6),
                                      ori_step_size=max(rotation_res, 1e-6)))
 

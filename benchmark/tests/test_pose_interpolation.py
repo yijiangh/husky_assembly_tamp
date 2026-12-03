@@ -28,6 +28,7 @@ def test_a_flipped_sign_gives_the_same_poses():
         assert np.allclose(a[0], b[0]) and np.allclose(a[1], b[1], atol=1e-7)
     # The last pose is the target, on the first pose's side; a target already there is handed back as it is.
     assert plain[-1] is TURNED and np.allclose(flipped[-1][1], TURNED[1])
+    assert flipped[-1][0] is FLIPPED[0] and isinstance(flipped[-1][1], tuple)
     assert len(list(pp.interpolate_poses(START, FLIPPED, 0.01, 0.025))) > 100
 
 

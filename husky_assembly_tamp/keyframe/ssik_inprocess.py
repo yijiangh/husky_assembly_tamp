@@ -322,6 +322,11 @@ def spatial_jacobian(module: Any, q: np.ndarray) -> np.ndarray:
     return jacobian
 
 
+def jacobian(arm: str, q, artifact_set: Optional[str] = None) -> np.ndarray:
+    """One arm's 6x6 Jacobian at the joints ``q`` (:func:`spatial_jacobian` of its solver set's geometry)."""
+    return spatial_jacobian(_get_module(arm, artifact_set), np.asarray(q, dtype=float))
+
+
 def fk(arm: str, q, artifact_set: Optional[str] = None) -> np.ndarray:
     """Forward kinematics: tool0 pose in the arm's ``*_ur_arm_base_link`` frame.
 

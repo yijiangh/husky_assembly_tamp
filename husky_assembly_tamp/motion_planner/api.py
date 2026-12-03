@@ -466,6 +466,65 @@ def _start_near_limits(start_conf, joint_names_12) -> List[Dict[str, Any]]:
     return found
 
 
+def _pair_on_start_solutions(planner, start_state, joint_names_12, scene, start_conf, world_from_bar_goal,
+                             check_collision: bool) -> Dict[str, Any]:
+    """The goal pose's branch pair on the start's IK solutions, or why there is none.
+
+    Args: as :func:`_goal_on_start_solution`.
+
+    Returns:
+        Dict[str, Any]: ``joints`` (twelve, or None) and, with None, ``reason``: ``collides`` (every such pair
+        does; ``pairs`` counts them), ``ik_unreachable_<arm>``, ``past_joint_limit`` or ``no_such_solution`` (``arms``
+        says which arm lacks its solution and why), or the endpoint IK's own reason.
+    """
+    from .dual_arm_task_space_rrt.core import solve_endpoint_dual_arm_ik
+
+    collides = _build_cfab_collision_fn(planner, start_state, joint_names_12) if check_collision else None
+    report: Dict[str, Any] = {}
+    on_start: List[bool] = []  # per pair on the start's solutions, whether it collides
+
+    def refused(conf) -> bool:
+        if not ik_labels.same_solutions(start_conf, conf):
+            return True
+        on_start.append(collides is not None and bool(collides(conf)))
+        return on_start[-1]
+
+    # * Every branch pair at the goal pose, nearest the start first; one off the start's labels counts as refused.
+    pair = solve_endpoint_dual_arm_ik(
+        **{key: scene[key] for key in ("robot", "arm_joints", "tool_link_left", "tool_link_right",
+                                       "grasp_bar_from_left", "grasp_bar_from_right")},
+        bar_pose=world_from_bar_goal, seed_conf=start_conf, rng=np.random.default_rng(0), max_attempts=1,
+        collision_fn=refused, report=report)
+    planner.set_robot_cell_state(start_state)
+    if pair is not None:
+        return {"joints": [float(v) for v in pair]}
+    if on_start:
+        return {"joints": None, "reason": "collides", "pairs": len(on_start)}
+    if str(report.get("reason", "")).startswith("ik_unreachable"):
+        return {"joints": None, "reason": report["reason"]}
+    arms = _arms_without_start_solution(scene, start_conf, world_from_bar_goal)
+    if not arms:
+        return {"joints": None, "reason": report.get("reason") or "no_valid_branch_pair"}
+    past_limit = all(why == "past_joint_limit" for why in arms.values())
+    return {"joints": None, "reason": "past_joint_limit" if past_limit else "no_such_solution", "arms": arms}
+
+
+def _arms_without_start_solution(scene, start_conf, world_from_bar_goal) -> Dict[str, str]:
+    """The arms that cannot hold the bar at the goal pose on the start's IK solution, each with why:
+    ``past_joint_limit`` (the solution exists, on the start's half turns only past a limit) or ``no_such_solution``."""
+    start_labels, arms = ik_labels.conf_labels(start_conf), {}
+    for arm in ("left", "right"):
+        target = pp.multiply(world_from_bar_goal, scene[f"grasp_bar_from_{arm}"])
+        seed, wanted = np.asarray(start_conf, dtype=float)[ssik_ik.ARM_SLICE[arm]], start_labels[arm]
+        if any(ik_labels.arm_label(arm, q).same_solution(wanted)
+               for q in ssik_ik.ssik_arm_branches(scene["robot"], arm, target, seed)):
+            continue
+        beyond = ssik_ik.ssik_arm_branches(scene["robot"], arm, target, seed, respect_limits=False)
+        same_signs = any(ik_labels.arm_label(arm, q).signs == wanted.signs for q in beyond)
+        arms[arm] = "past_joint_limit" if same_signs else "no_such_solution"
+    return arms
+
+
 def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_conf, goal_conf, world_from_bar_goal,
                             goal_pinned: bool, check_collision: bool):
     """The goal posture on the start's IK solutions (``ik_labels``), and both ends' labels.
@@ -473,6 +532,9 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
     A goal that already is on them comes back as given. Otherwise, unless the caller pinned the goal joints, the goal
     pose's branch pair with the start's labels on both arms is taken when it is collision-free. With an end near a
     singularity the labels say nothing (``ik_labels.SINGULAR_MARGINS``): the goal is searched for as given.
+
+    A refusal carries that pair, or why there is none, as ``goal_on_start_solutions``
+    (:func:`_pair_on_start_solutions`): a caller with a pinned goal can plan again to its ``joints``.
 
     Args:
         planner: the compas_fab planner, the cell loaded; left at ``start_state``.
@@ -490,29 +552,20 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
         ``goal_repicked``, and ``near_singularity``: which end's arm and measure, mostly none), and whether to
         search: both ends on the same solutions, or one too near a singularity to tell.
     """
-    from .dual_arm_task_space_rrt.core import solve_endpoint_dual_arm_ik
-
     near = [{"end": end, **found} for end, conf in (("start", start_conf), ("goal", goal_conf))
             for found in ik_labels.near_singularity(conf)]
     ends = {"start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf),
             "same": ik_labels.same_solutions(start_conf, goal_conf), "goal_repicked": False, "near_singularity": near}
     if ends["same"] or near:
         return goal_conf, ends, True
-    if goal_pinned:
+    found = _pair_on_start_solutions(planner, start_state, joint_names_12, scene, start_conf, world_from_bar_goal,
+                                     check_collision)
+    if goal_pinned or found["joints"] is None:
+        ends["goal_on_start_solutions"] = found
         return goal_conf, ends, False
-    collides = _build_cfab_collision_fn(planner, start_state, joint_names_12) if check_collision else None
-    # * Every branch pair at the goal pose, nearest the start first; one off the start's labels counts as refused.
-    other = solve_endpoint_dual_arm_ik(
-        **{key: scene[key] for key in ("robot", "arm_joints", "tool_link_left", "tool_link_right",
-                                       "grasp_bar_from_left", "grasp_bar_from_right")},
-        bar_pose=world_from_bar_goal, seed_conf=start_conf, rng=np.random.default_rng(0), max_attempts=1,
-        collision_fn=lambda conf: (not ik_labels.same_solutions(start_conf, conf)
-                                   or (collides is not None and collides(conf))))
-    planner.set_robot_cell_state(start_state)
-    if other is None:
-        return goal_conf, ends, False
+    other = np.asarray(found["joints"], dtype=float)
     ends.update(goal_first_pick=ends["goal"], goal=ik_labels.labels_info(other), same=True, goal_repicked=True)
-    return np.asarray(other, dtype=float), ends, True
+    return other, ends, True
 
 
 # How long the goal-branch probe may spend proving that an authored goal conf
@@ -1218,7 +1271,10 @@ def plan_constrained_dual_arm(
     ``info["ik_solutions"]``. With a start from ``start_state`` and
     ``goal_ee_frames`` the goal posture is picked on the start's solutions;
     when none is collision-free, or ``goal_conf`` is on other ones, nothing is
-    searched: ``failure_reason`` is ``ends_on_different_ik_solutions``. An end
+    searched: ``failure_reason`` is ``ends_on_different_ik_solutions``, and
+    ``info["ik_solutions"]["goal_on_start_solutions"]`` holds the goal pose's
+    ``joints`` on the start's solutions (to plan to instead of a refused
+    ``goal_conf``), or None with the ``reason`` there are none. An end
     too near a singularity for its label to be trusted is never refused: it
     is searched for as given and named in ``info["ik_solutions"]["near_singularity"]``.
     A goal posture ``derive_start`` picks is put on the whole turns with the
@@ -1297,9 +1353,11 @@ def plan_constrained_dual_arm(
         path, info = plan_constrained_dual_arm(planner, strict_state, strict_contacts=False, **arguments)
         info["strict_contacts"] = {"allowances_removed": len(removed)}
         known_goal = goal_conf if goal_conf is not None else (prm_options or {}).get("goal_turn_reference")
-        # * The roadmap says itself when the goal was the problem; any other failure of it is not about the goal.
+        # * The roadmap says itself when the goal was the problem; any other failure of it is not about the goal,
+        # * and neither is a refusal for the ends' IK solutions: that reason is kept.
         reason = str(info.get("failure_reason") or "")
-        at_goal = not reason.startswith(("prm_", "dense_check")) or reason == "prm_goal_unholdable"
+        at_goal = (not reason.startswith(("prm_", "dense_check", "ends_on_different_ik_solutions"))
+                   or reason == "prm_goal_unholdable")
         if path is None and known_goal is not None and removed and at_goal:
             # Why the goal failed, when it did: is it only the mate's parts, which the state no longer lets touch?
             left_names, right_names = _arm_joint_names(planner.client.robot_cell)

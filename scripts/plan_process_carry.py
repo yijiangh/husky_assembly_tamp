@@ -8,9 +8,9 @@ process places one; the bar carry is planned from a derived start to the
 authored goal with ``plan_constrained_dual_arm``, on a roadmap precomputed
 for the bar (``--cdfm-backend prm``) or with the task-space BiRRT
 (``--cdfm-backend birrt``). With ``--starts-file`` the BiRRT starts from a loading posture too
-(``motion_planner/carry_search.py``): it picks one among the file's loading poses, then a grid of them, checks the
-drive in (``--station``) and the insert and retreat as the roadmap backend does, and ``--max-time`` is its whole
-budget for finding the path.
+(``motion_planner/carry_search.py``): it picks one among the file's loading poses at any roll, then a grid of them,
+class by class (``--class-order``), with the drive in (``--station``) checked first and the insert and retreat
+checked as the roadmap backend does; ``--max-time`` is the time for its searches.
 
 Run from the repository root::
 
@@ -95,7 +95,11 @@ from husky_assembly_tamp.benchmark.process_export import (  # noqa: E402
 )
 from husky_assembly_tamp.motion_planner import api  # noqa: E402
 from husky_assembly_tamp.motion_planner import ssik_ik  # noqa: E402
-from husky_assembly_tamp.motion_planner.carry_search import PAIR_TIMES, grid_poses, plan_carry as plan_birrt_carry  # noqa: E402
+from husky_assembly_tamp.motion_planner.carry_search import (  # noqa: E402
+    CLASS_ORDER,
+    PAIR_TIMES,
+    plan_carry as plan_birrt_carry,
+)
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.smooth import (  # noqa: E402
     DEFAULT_ROUND_RADIUS,
     DEFAULT_ROUND_TOLERANCE,
@@ -433,16 +437,17 @@ def plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames,
 
 
 def loading_poses_for(args) -> List[Any]:
-    """The loading poses the BiRRT may start from, in the order tried: ``--starts-file``'s, then the class grid.
-
-    Returns:
-        List[Any]: ``(name, poses)`` groups (``carry_search.plan_carry``), only of ``--cdfm-home-anchor``'s class.
-    """
+    """``--starts-file``'s loading poses (``carry_search.plan_carry``), only of ``--cdfm-home-anchor``'s class."""
     with open(args.starts_file, "r", encoding="utf-8") as handle:
         listed = [{**pose, "source": "file"} for pose in json.load(handle)["starts"]]
-    groups = [("starts file", listed), ("class grid", grid_poses(args.prm_walk_grid_step))]
-    return [(name, [pose for pose in poses if args.cdfm_home_anchor in ("all", pose["carry"])])
-            for name, poses in groups]
+    return [pose for pose in listed if args.cdfm_home_anchor in ("all", pose["carry"])]
+
+
+def class_order_for(args) -> Optional[List[str]]:
+    """``--class-order`` as ``carry_search.plan_carry`` takes it, cut down to ``--cdfm-home-anchor``'s class."""
+    if args.cdfm_home_anchor != "all":
+        return [args.cdfm_home_anchor]
+    return None if args.class_order == "any" else args.class_order.split(",")
 
 
 def plan_carry(args) -> int:
@@ -575,13 +580,14 @@ def plan_carry(args) -> int:
     with mirror.lend() as planner:
         state = mirror.state
         if args.cdfm_backend == "birrt" and args.starts_file:
-            # * The BiRRT from a loading posture it picks: the file's loading poses, then the class grid.
+            # * The BiRRT from a loading posture it picks: the file's loading poses at every roll, then the class grid.
             home = home_joints(process, args.bar, robot)
             confs, info = plan_birrt_carry(
                 planner, state, active_bar_id=action.bar, goal_ee_frames=goal_frames,
                 loading_poses=loading_poses_for(args), home_conf=[float(home[name]) for name in names],
                 goal_accept=follow, start_accept=drive, max_time=args.max_time,
                 pair_times=[float(t) for t in args.pair_times.split(",")], random_seed=args.seed,
+                class_order=class_order_for(args), grid_step_m=args.prm_walk_grid_step,
                 position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
                 round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg)
         else:
@@ -691,13 +697,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="with --goal frames on the roadmap: take any end posture, without checking that the "
                              "insert and the retreat can be planned from it")
     parser.add_argument("--max-time", type=float, default=DEFAULT_MAX_TIME_S,
-                        help="BiRRT time budget (s); with --starts-file, for all its searches and checks together")
+                        help="BiRRT time budget (s); with --starts-file, for all its searches together")
     parser.add_argument("--starts-file", default="",
                         help="with the BiRRT: start from a loading posture, picked among this file's loading poses "
                              "(a starts file of prm_carry_search.py, or asset/carry_poses.json) and then a grid of "
                              "them, instead of walking back from the goal")
     parser.add_argument("--pair-times", default=",".join(f"{limit:g}" for limit in PAIR_TIMES),
                         help="with --starts-file: the time limit of one search, round by round (s)")
+    parser.add_argument("--class-order", default=",".join(CLASS_ORDER),
+                        help="with --starts-file: the classes of loading poses, most wanted first; 'any' for no "
+                             "preference (all classes as one)")
     parser.add_argument("--dense-check-step-deg", type=float, default=0.1,
                         help="with --starts-file: check the finished path between its rows at this joint step, as "
                              "the roadmap backend does (0: off)")

@@ -808,7 +808,7 @@ def sample_chunk(tools: WorkerTools, config: SamplerConfig, seed: int, chunk_ind
 
 def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
                     turn_references: Sequence[Tuple[str, Sequence[float]]],
-                    counters: Dict[str, float]) -> List[Dict[str, Any]]:
+                    counters: Dict[str, float], allow_rescue: bool = True) -> List[Dict[str, Any]]:
     """All collision-free ways of holding the bar at one pose.
 
     Both arms are solved for every analytical branch at their grasp, and every
@@ -830,6 +830,8 @@ def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
         turn_references (Sequence[Tuple[str, Sequence[float]]]): named
             12-joint references, e.g. ``[("given", library_conf), ("home", home)]``.
         counters (Dict[str, float]): tally.
+        allow_rescue (bool): let ssik try its slow numeric rescue for an arm the exact solver finds nothing for;
+            off for a pose that is one of many tried, where out of reach is a fine answer.
 
     Returns:
         List[Dict[str, Any]]: one entry per distinct configuration, with
@@ -840,7 +842,7 @@ def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
     model = tools.model
     branches = {
         arm: arm_branches(model, arm, tool_target_from_bar(model, arm, world_from_bar),
-                          seed6=None, allow_rescue=True, counters=counters)
+                          seed6=None, allow_rescue=allow_rescue, counters=counters)
         for arm in ARMS
     }
     first_reference = np.asarray(turn_references[0][1], dtype=float)

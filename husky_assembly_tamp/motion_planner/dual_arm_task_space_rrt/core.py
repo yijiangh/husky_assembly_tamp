@@ -3656,9 +3656,13 @@ def plan_pose_birrt(
     recorder: Optional[SearchRecorder] = None,
     endpoint_collision_fn: Optional[Callable[[FullConf], bool]] = None,
     goal_turns_free: bool = False,
+    sample_fn: Optional[Callable[[np.random.Generator], PoseLike]] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[Optional[List[PoseLike]], Optional[List[FullConf]]]:
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
+
+    ``sample_fn`` draws the bar pose a tree grows toward, from the search's random source; None draws uniformly in
+    the box around the robot (:func:`sample_pose`).
 
     A path ends on ``goal_conf``; with ``goal_turns_free`` it may also end on
     the same posture with joints whole turns away (for a goal the caller gave
@@ -3684,6 +3688,8 @@ def plan_pose_birrt(
     seam where the trees meet) are only counted, not recorded.
     """
     rng = np.random.default_rng(random_seed)
+    if sample_fn is None:
+        sample_fn = lambda source: sample_pose(robot, goal_pose, source, 0.0, workspace_xy, workspace_z)[0]  # noqa: E731
     feature_points = list(feature_points) if feature_points is not None else get_bar_feature_points()
     if enable_collision:
         if planner is None or start_state is None or active_bar_id is None:
@@ -3798,7 +3804,7 @@ def plan_pose_birrt(
             if rng.random() < goal_sample_prob:
                 target_pose = (nodes_a[0].config if not grow_a_first else nodes_b[0].config)
             else:
-                target_pose, _ = sample_pose(robot, goal_pose, rng, 0.0, workspace_xy, workspace_z)
+                target_pose = sample_fn(rng)
 
             nearest = nearest_node(tree_grow, target_pose, dist_metric, feature_points, fvecs_grow)
             grow_name, other_name = ("a", "b") if grow_a_first else ("b", "a")

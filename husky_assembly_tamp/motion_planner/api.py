@@ -1178,6 +1178,37 @@ def _densify(info: Dict[str, Any], path_poses, path_confs, post_scene, joint_col
     return path_poses, path_confs
 
 
+def _latest_dense_free(stages, collides_many, step_deg: float, explain) -> Tuple[Optional[Tuple[Any, Any]], dict]:
+    """The latest stage of a path that is free along the straight joint moves between its waypoints too.
+
+    Args:
+        stages: the path as each step after the search left it, oldest first: ``(name, poses, joints)``.
+        collides_many: says for each of some joints whether they collide (``dense_check.dense_check``).
+        step_deg (float): the largest move of any joint between two checked points, degrees.
+        explain: names the colliding parts at some joints.
+
+    Returns:
+        Tuple[Optional[Tuple[Any, Any]], dict]: the poses and joints of the latest stage that passes (None when
+        none does), and the report: ``ok``, ``used`` (that stage's name), ``n_points``, ``step_deg`` and per
+        ``failed`` stage its first hit (``path``, ``segment``, ``alpha``, ``pairs``).
+    """
+    from .dense_check import dense_check
+
+    report: Dict[str, Any] = {"step_deg": step_deg, "used": None, "failed": []}
+    kept = None
+    for name, poses, confs in reversed(stages):
+        found = dense_check(confs, collides_many, float(np.radians(step_deg)))
+        report["n_points"] = found["n_points"]
+        if found["ok"]:
+            report["used"], kept = name, (poses, confs)
+            break
+        hit = found["first_hit"]
+        report["failed"].append({"path": name, "segment": hit["segment"], "alpha": hit["alpha"],
+                                 "pairs": explain(hit["conf"])})
+    report["ok"] = kept is not None
+    return kept, report
+
+
 def plan_constrained_dual_arm(
     planner,
     start_state: RobotCellState,
@@ -1217,8 +1248,24 @@ def plan_constrained_dual_arm(
     floor: bool = True,
     strict_contacts: bool = True,
     start_accept: Optional[Callable[[np.ndarray], str]] = None,
+    goal_turns_free: Optional[bool] = None,
+    accept_found: Optional[Callable[[List[np.ndarray]], str]] = None,
+    dense_check_step_deg: float = 0.0,
+    sample_fn: Optional[Callable[[np.random.Generator], Any]] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """Constrained dual-arm SE(3) RRT with a rigid bar grasp.
+
+    Four options of the search backend, used by ``carry_search.plan_carry``:
+
+    - ``goal_turns_free`` (None = only for a goal given as poses): a path to ``goal_conf`` may also end on that
+      posture with joints whole turns away.
+    - ``accept_found`` is asked about a found path's joints before the slow steps after the search: "" to take it,
+      or why not (``failure_reason`` is then ``path_refused``, the answer ``info["refused"]``). The steps after an
+      accepted path keep its end exactly, whole turns too.
+    - ``dense_check_step_deg`` (0 = off) checks the finished path along the straight joint moves between its
+      waypoints, as the roadmap backend does: the latest step's path that passes is returned
+      (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
+    - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
 
     ``strict_contacts`` (default True) plans with nothing the arms carry or
     wear allowed to touch a standing body: the contacts the scene allows
@@ -1674,7 +1721,9 @@ def plan_constrained_dual_arm(
         post_threshold = joint_continuity_threshold_rad
 
     # Goal poses, not goal joints: the same posture with a joint a whole turn away is as good an end.
-    turns_free = goal_conf is None
+    turns_free = goal_conf is None if goal_turns_free is None else bool(goal_turns_free)
+    # Whether the steps after the search may move the end by whole turns: not once a caller accepted it.
+    end_turns_free = turns_free and accept_found is None
     with pp.WorldSaver():
         # * The search checks with the fast check; the ends, the found path and everything after it (repair,
         # * smoothing, rounding, densifying) with compas_fab's.
@@ -1740,6 +1789,7 @@ def plan_constrained_dual_arm(
             # ! **_unused_kwargs and left info["profile"] empty).
             debug_tree_out=planner_profile,
             recorder=SearchRecorder() if record_search else None,
+            sample_fn=sample_fn,
         )
         info["profile"] = planner_profile
         info["path_poses"] = path_poses
@@ -1761,6 +1811,13 @@ def plan_constrained_dual_arm(
                 info["final_check"].update(waypoint=hit, pairs=joint_collision_fn.explain(path_confs[hit]))
                 info["failure_reason"] = "search_path_collision"
                 planner.set_robot_cell_state(start_state)
+                return None, info
+        if accept_found is not None and path_confs is not None:
+            # * The caller's say on the found path, before the slow steps after the search.
+            why_not = accept_found([np.asarray(q, dtype=float) for q in path_confs])
+            planner.set_robot_cell_state(start_state)
+            if why_not:
+                info["failure_reason"], info["refused"] = "path_refused", str(why_not)
                 return None, info
 
         # The scene every re-solve after the search works in: the same robot
@@ -1795,6 +1852,8 @@ def plan_constrained_dual_arm(
 
         # ! Each step below solves joints again: one that moves the path's end off the goal joints is dropped
         # ! (_unless_end_moved), so the path ends where the search ended it.
+        # The path as each step leaves it, for the dense check.
+        stages = [("search", path_poses, path_confs)]
         if enable_smoothing and path_confs is not None:
             smooth_profile: Dict[str, Any] = {}
             found, smooth_start = (path_poses, path_confs), perf_counter()
@@ -1817,18 +1876,34 @@ def plan_constrained_dual_arm(
             info["smooth_profile"] = smooth_profile
             info["path_poses"] = path_poses
             path_poses, path_confs = _unless_end_moved(info, "smoothing", found, (path_poses, path_confs),
-                                                       turns_free)
+                                                       end_turns_free)
+            stages.append(("smoothed", path_poses, path_confs))
 
         if round_corners is not None and path_confs is not None:
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "round_corners", found, _round_corners(
                 info, round_corners, path_poses, path_confs, post_scene, joint_collision_fn, feature_points,
-                position_res, rotation_res, post_threshold), turns_free)
+                position_res, rotation_res, post_threshold), end_turns_free)
+            stages.append(("rounded", path_poses, path_confs))
         if densify_step != 0.0 and path_poses is not None and path_confs is not None:
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "densify", found, _densify(
                 info, path_poses, path_confs, post_scene, joint_collision_fn, post_threshold, densify_step),
-                turns_free)
+                end_turns_free)
+            stages.append(("densified", path_poses, path_confs))
+        if dense_check_step_deg > 0.0 and search_collision_fn is not None and path_confs is not None:
+            # * The dense check, as the roadmap backend's: the latest step's path that is free between its rows too.
+            check_start = perf_counter()
+            kept, report = _latest_dense_free(stages, lambda dense: [search_collision_fn(conf) for conf in dense],
+                                              dense_check_step_deg, joint_collision_fn.explain)
+            report["wall_s"] = perf_counter() - check_start
+            info["dense_check"] = report
+            if kept is None:
+                info["failure_reason"] = "dense_check_collision"
+                planner.set_robot_cell_state(start_state)
+                return None, info
+            path_poses, path_confs = kept
+            info["path_poses"] = path_poses
 
     # Restore: WorldSaver already rewound the pybullet world; this re-syncs
     # cfab's Python-side cache to start_state (the RRT's last collision check
@@ -1955,7 +2030,6 @@ def _plan_constrained_dual_arm_on_roadmap(
     )
     from .dual_arm_task_space_rrt.smooth import smooth_dual_arm_pose_path
     from .holding_prm.holding import matrix_from_pose
-    from .dense_check import dense_check
     from .holding_prm.online import OnlineSettings, check_confs, plan_on_roadmap
 
     options = dict(prm_options or {})
@@ -2118,20 +2192,11 @@ def _plan_constrained_dual_arm_on_roadmap(
         check_start = perf_counter()
         counters = prm_info.setdefault("counters", {}).setdefault("dense", {})
         explain = _build_cfab_collision_fn(planner, start_state, joint_names_12).explain
-        report: Dict[str, Any] = {"step_deg": step_deg, "used": None, "failed": []}
-        for name, poses, confs in reversed(stages):
-            found = dense_check(confs, lambda dense: check_confs(pools[0], dense, "full", counters),
-                                float(np.radians(step_deg)))
-            report["n_points"] = found["n_points"]
-            if found["ok"]:
-                report["used"] = name
-                path_poses, path_confs = poses, confs
-                break
-            hit = found["first_hit"]
-            report["failed"].append({"path": name, "segment": hit["segment"], "alpha": hit["alpha"],
-                                     "pairs": explain(hit["conf"])})
+        kept, report = _latest_dense_free(stages, lambda dense: check_confs(pools[0], dense, "full", counters),
+                                          step_deg, explain)
+        if kept is not None:
+            path_poses, path_confs = kept
         planner.set_robot_cell_state(start_state)
-        report["ok"] = report["used"] is not None
         prm_info["dense_check"] = report
         prm_info.setdefault("timings", {})["dense_check_s"] = perf_counter() - check_start
         if not report["ok"]:

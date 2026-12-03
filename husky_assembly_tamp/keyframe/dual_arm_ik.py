@@ -236,7 +236,7 @@ def _set_random_dual_arm_config(planner, state, groups):
         state.robot_configuration.merge(rcell.random_configuration(group))
 
 
-def _link_world_frame_m(planner, link_name: str):
+def link_world_frame_m(planner, link_name: str):
     """Return a URDF link's current world pose as a compas Frame (meters).
 
     Reads the pose straight from PyBullet so it reflects the robot's CURRENT base
@@ -285,6 +285,10 @@ def _link_world_frame_m(planner, link_name: str):
     x_axis = (rot[0], rot[3], rot[6])
     y_axis = (rot[1], rot[4], rot[7])
     return Frame(list(map(float, pos)), list(map(float, x_axis)), list(map(float, y_axis)))
+
+
+#: The name before it was public; kept for code that imports it.
+_link_world_frame_m = link_world_frame_m
 
 
 def _group_arm_values(configuration, joint_names):
@@ -358,7 +362,7 @@ def _ssik_branch_data(
     Args:
         planner (PyBulletPlanner): active planner with the dual-arm cell loaded.
         seed_state (RobotCellState): state posed at the target base; pushed into
-            PyBullet here so ``_link_world_frame_m`` reads the right base pose.
+            PyBullet here so ``link_world_frame_m`` reads the right base pose.
         base_frame_world_mm (np.ndarray): 4x4 mm base frame (accepted for parity /
             documentation; the base is already baked into ``seed_state``).
         tool0_left_world_mm, tool0_right_world_mm (np.ndarray): 4x4 mm tool0 targets.
@@ -398,7 +402,7 @@ def _ssik_branch_data(
     for side, group, tool0_mm in sides:
         base_link = config.SSIK_ARM_BUILD[side][0]
         # Both frames in meters: arm base in world, and the tool0 target in world.
-        base_mat = frame_to_m_matrix(_link_world_frame_m(planner, base_link))
+        base_mat = frame_to_m_matrix(link_world_frame_m(planner, base_link))
         tool0_mat = frame_to_m_matrix(mm_matrix_to_m_frame(Frame, tool0_mm))
         # ssik wants the target in the arm's base-link frame.
         target_in_base = np.linalg.inv(base_mat) @ tool0_mat

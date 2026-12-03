@@ -13,12 +13,37 @@ husky_assembly_tamp/
   setup.py                       install spec (pins the whole planning stack)
   husky_assembly_tamp/           the importable Python package
     keyframe/                    base search + dual-arm IK + walkable ground
+    placement/                   where a base may stand for its arm poses, and how far it may miss
     motion_planner/              the RRT motion planners
     utils/                       shared helpers
   scripts/                       the two headless entry points (see below)
     headless_bar_action_planner.py   solve a plan
     replay_bar_action_plan.py        inspect / collision-check a plan
+  tests/                         pytest; needs no robot
 ```
+
+### `placement`: one arm or two, for the design workflow and the execution monitor
+
+The design workflow solves and certifies its bases with it. At execution it answers what the drive's error did: does the
+saved chain still work where the robot stands? It reads no scene: the caller gives one `World` per pose, which returns
+signed distances (see the package docstring; the design workflow's is `core.process_planning.PoseWorld`, on
+scaffolding_assembly_core's mirror, which must have signed distances: 4d0fc81 or later).
+
+```python
+from husky_assembly_tamp.placement import arms, chain, probe, solve
+
+cell = planner.client.robot_cell
+robot_arms = arms.dual_arms(cell)                                   # a support robot: [arms.arm(cell, "arm", group, "alice")]
+depends = arms.base_groups(robot_id, cell.robot_model, [a.joints for a in robot_arms], state).depends
+saved = chain.Chain({role: joints_of[role] for role in roles}, {})  # role -> {joint name: radians}
+followed = probe.ChainProbe(planner, robot_arms, roles, targets, worlds, saved, planned_base_mm, depends=depends, band=0.02)
+
+here, = followed.at([live_base_mm])       # the arms on the same targets and IK branches from the live base
+here.allowed, here.why, here.lowest(0.02), here.data.joints
+margin, why = solve.certify(followed, need=0.001)                   # how far the drive may miss: margin.k, in sigmas
+```
+
+- ! `live_base_mm` is taken in the planned base's plane: only its position and heading there count.
 
 ---
 

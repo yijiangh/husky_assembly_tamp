@@ -471,7 +471,8 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
     """The goal posture on the start's IK solutions (``ik_labels``), and both ends' labels.
 
     A goal that already is on them comes back as given. Otherwise, unless the caller pinned the goal joints, the goal
-    pose's branch pair with the start's labels on both arms is taken when it is collision-free.
+    pose's branch pair with the start's labels on both arms is taken when it is collision-free. With an end near a
+    singularity the labels say nothing (``ik_labels.SINGULAR_MARGINS``): the goal is searched for as given.
 
     Args:
         planner: the compas_fab planner, the cell loaded; left at ``start_state``.
@@ -486,14 +487,19 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
 
     Returns:
         Tuple[np.ndarray, dict, bool]: the goal to plan to, the ends' labels (``start``, ``goal``, ``same``,
-        ``goal_repicked``), and whether both ends are on the same solutions.
+        ``goal_repicked``, and ``near_singularity``: which end's arm and measure, mostly none), and whether to
+        search: both ends on the same solutions, or one too near a singularity to tell.
     """
     from .dual_arm_task_space_rrt.core import solve_endpoint_dual_arm_ik
 
+    near = [{"end": end, **found} for end, conf in (("start", start_conf), ("goal", goal_conf))
+            for found in ik_labels.near_singularity(conf)]
     ends = {"start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf),
-            "same": ik_labels.same_solutions(start_conf, goal_conf), "goal_repicked": False}
-    if ends["same"] or goal_pinned:
-        return goal_conf, ends, ends["same"]
+            "same": ik_labels.same_solutions(start_conf, goal_conf), "goal_repicked": False, "near_singularity": near}
+    if ends["same"] or near:
+        return goal_conf, ends, True
+    if goal_pinned:
+        return goal_conf, ends, False
     collides = _build_cfab_collision_fn(planner, start_state, joint_names_12) if check_collision else None
     # * Every branch pair at the goal pose, nearest the start first; one off the start's labels counts as refused.
     other = solve_endpoint_dual_arm_ik(
@@ -1212,7 +1218,9 @@ def plan_constrained_dual_arm(
     ``info["ik_solutions"]``. With a start from ``start_state`` and
     ``goal_ee_frames`` the goal posture is picked on the start's solutions;
     when none is collision-free, or ``goal_conf`` is on other ones, nothing is
-    searched: ``failure_reason`` is ``ends_on_different_ik_solutions``.
+    searched: ``failure_reason`` is ``ends_on_different_ik_solutions``. An end
+    too near a singularity for its label to be trusted is never refused: it
+    is searched for as given and named in ``info["ik_solutions"]["near_singularity"]``.
     A goal posture ``derive_start`` picks is put on the whole turns with the
     most room to the joint limits; a start from ``start_state`` is never
     changed, its joints within 5 degrees of a limit are reported as
@@ -1491,14 +1499,14 @@ def plan_constrained_dual_arm(
         )
         if stage >= 2 and ssik_ik.ik_backend() == "ssik":
             # * Both ends on the same IK solutions, or no search: the bar-space search cannot change solution.
-            goal_conf_arr, ik_solutions, same = _goal_on_start_solution(
+            goal_conf_arr, ik_solutions, search = _goal_on_start_solution(
                 planner, start_state, joint_names_12,
                 {"robot": robot_puid, "arm_joints": arm_joints, "tool_link_left": tool_link_left,
                  "tool_link_right": tool_link_right, "grasp_bar_from_left": grasp_bar_from_left,
                  "grasp_bar_from_right": grasp_bar_from_right},
                 start_conf, goal_conf_arr, world_from_bar_goal, goal_pinned=goal_conf is not None,
                 check_collision=stage >= 3)
-            if not same:
+            if not search:
                 return None, {"failure_reason": "ends_on_different_ik_solutions", "ik_solutions": ik_solutions,
                               "start_conf": [float(v) for v in start_conf],
                               "goal_conf": [float(v) for v in goal_conf_arr]}

@@ -8,18 +8,26 @@ arm's singularities (the determinant of its Jacobian is a constant times their p
     wrist     sin(wrist_2 joint)
 
 A motion that keeps away from the singularities keeps all three signs, so two postures with different labels are only
-joined through a singularity. The elbow and wrist_2 joints range past half a turn: the half turn each is in is part
-of the label, as the same sign a whole turn away is as far.
+joined through a singularity. The elbow and wrist_2 joints range past half a turn: the half turn each is in is the
+label (its sign follows from it), as the same sign a whole turn away is as far.
+
+! The measures are an ideal UR's and the arms are calibrated: a measure under its ``SINGULAR_MARGINS`` says nothing
+! about the solution (:func:`near_singularity`), so nothing may be refused on such a label.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from husky_assembly_tamp.keyframe import ssik_inprocess
 from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, ELBOW, WRIST_2
+
+MEASURES = ("shoulder", "elbow", "wrist")
+#: Under these (metres, then the two sines) a measure's sign is not trusted: on the calibrated arms the Jacobian's
+#: determinant was seen to change sign up to 47 mm, 0.036 and 0.024 from the measures' zeros.
+SINGULAR_MARGINS = (0.06, 0.05, 0.05)
 
 
 @dataclass(frozen=True)
@@ -27,7 +35,8 @@ class ArmLabel:
     """One arm's IK solution.
 
     Attributes:
-        signs (str): the signs of the shoulder, elbow and wrist measures, e.g. ``"+-+"``.
+        signs (str): the signs of the shoulder, elbow and wrist measures, e.g. ``"+-+"``, for people to read. The
+            elbow's and the wrist's are their half turn's: "+" from 0 up to 180 degrees, "-" from 180 up to 360.
         half_turns (Tuple[int, int]): the half turn the elbow and the wrist_2 joint are in (0 is 0 to 180 degrees).
         measures (Tuple[float, float, float]): the three measures; one near zero is near that singularity.
     """
@@ -37,8 +46,12 @@ class ArmLabel:
     measures: Tuple[float, float, float]
 
     def same_solution(self, other: "ArmLabel") -> bool:
-        """Whether both are the same IK solution: the same signs in the same half turns."""
-        return self.signs == other.signs and self.half_turns == other.half_turns
+        """Whether both are the same IK solution: the same shoulder sign and the same two half turns."""
+        return self.signs[0] == other.signs[0] and self.half_turns == other.half_turns
+
+    def near_singularity(self) -> List[str]:
+        """The measures (``MEASURES``) under their margin: this label is not to be trusted when there is one."""
+        return [name for name, value, margin in zip(MEASURES, self.measures, SINGULAR_MARGINS) if abs(value) < margin]
 
     def to_dict(self) -> Dict[str, Any]:
         """The label as plain data, for a plan's info."""
@@ -68,8 +81,10 @@ def arm_label(arm: str, q6: Sequence[float], artifact_set: Optional[str] = None)
     normal = np.cross(z1, z2)
     measures = (float((centre - p1) @ normal / np.linalg.norm(normal)), float(np.sin(q[ELBOW])),
                 float(np.sin(q[WRIST_2])))
-    return ArmLabel("".join("+" if value > 0.0 else "-" for value in measures),
-                    (int(np.floor(q[ELBOW] / np.pi)), int(np.floor(q[WRIST_2] / np.pi))), measures)
+    half_turns = (int(np.floor(q[ELBOW] / np.pi)), int(np.floor(q[WRIST_2] / np.pi)))
+    # The elbow's and the wrist's signs come from their half turns, so the two never disagree at a sine of zero.
+    signs = ("+" if measures[0] > 0.0 else "-") + "".join("+" if turn % 2 == 0 else "-" for turn in half_turns)
+    return ArmLabel(signs, half_turns, measures)
 
 
 def conf_labels(conf12: Sequence[float], artifact_set: Optional[str] = None) -> Dict[str, ArmLabel]:
@@ -82,6 +97,12 @@ def same_solutions(conf_a: Sequence[float], conf_b: Sequence[float], artifact_se
     """Whether two twelve-joint postures are the same IK solution on both arms."""
     a, b = conf_labels(conf_a, artifact_set), conf_labels(conf_b, artifact_set)
     return all(a[arm].same_solution(b[arm]) for arm in a)
+
+
+def near_singularity(conf12: Sequence[float], artifact_set: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The measures of twelve joints under their margin, each as ``{"arm", "measure", "value"}``; mostly none."""
+    return [{"arm": arm, "measure": name, "value": label.measures[MEASURES.index(name)]}
+            for arm, label in conf_labels(conf12, artifact_set).items() for name in label.near_singularity()]
 
 
 def labels_info(conf12: Sequence[float], artifact_set: Optional[str] = None) -> Dict[str, Dict[str, Any]]:

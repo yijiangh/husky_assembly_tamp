@@ -56,6 +56,50 @@ def test_a_whole_turn_of_wrist_2_keeps_the_signs_but_is_another_solution():
     assert a.same_solution(ik_labels.arm_label("left", turned))
 
 
+@pytest.mark.parametrize("joint", (ik_labels.ELBOW, ik_labels.WRIST_2))
+def test_at_a_sine_of_zero_the_sign_is_the_half_turns(joint):
+    q = np.array([0.3, -1.2, 1.4, -0.5, 1.0, 0.2])
+    for value, half_turn, sign in ((0.0, 0, "+"), (np.pi, 1, "-"), (-np.pi, -1, "-"), (-1e-12, -1, "-"),
+                                   (np.pi - 1e-12, 0, "+")):
+        q[joint] = value
+        label = ik_labels.arm_label("left", q)
+        which = (ik_labels.ELBOW, ik_labels.WRIST_2).index(joint)
+        assert label.half_turns[which] == half_turn and label.signs[1 + which] == sign
+        assert ik_labels.MEASURES[1 + which] in label.near_singularity()
+
+
+def test_a_measure_under_its_margin_is_named_and_one_over_it_is_not():
+    q = np.array([0.3, -1.2, 1.4, -0.5, 1.0, 0.2])
+    assert ik_labels.arm_label("left", q).near_singularity() == []
+    assert ik_labels.near_singularity(np.concatenate([q, q])) == []
+    for joint, name, margin in ((ik_labels.ELBOW, "elbow", 0.05), (ik_labels.WRIST_2, "wrist", 0.05)):
+        inside, outside = q.copy(), q.copy()
+        inside[joint], outside[joint] = np.arcsin(0.8 * margin), np.arcsin(1.2 * margin)
+        assert ik_labels.arm_label("right", inside).near_singularity() == [name]
+        assert ik_labels.arm_label("right", outside).near_singularity() == []
+        found = ik_labels.near_singularity(np.concatenate([q, inside]))
+        assert [(entry["arm"], entry["measure"]) for entry in found] == [("right", name)]
+        assert found[0]["value"] == pytest.approx(0.8 * margin)
+    # The shoulder: the wrist centre 3 cm, then 9 cm from the plane through the shoulder's axes.
+    lift = with_shoulder_measure(q, 0.03)
+    assert ik_labels.arm_label("left", lift).near_singularity() == ["shoulder"]
+    assert ik_labels.arm_label("left", with_shoulder_measure(q, 0.09)).near_singularity() == []
+
+
+def with_shoulder_measure(q6, distance: float) -> np.ndarray:
+    """``q6`` with its shoulder lift moved (by bisection) until the shoulder measure is ``distance``."""
+    def measure(lift):
+        q = np.array(q6, dtype=float)
+        q[1] = lift
+        return ik_labels.arm_label("left", q).measures[0] - distance, q
+    low, high = -3.0, -2.0
+    assert measure(low)[0] * measure(high)[0] < 0.0
+    for _ in range(60):
+        mid = 0.5 * (low + high)
+        low, high = (mid, high) if measure(low)[0] * measure(mid)[0] > 0.0 else (low, mid)
+    return measure(low)[1]
+
+
 class Ends:
     """A start, and the goal pose's branch pairs with a stand-in for the endpoint IK that walks them."""
 
@@ -107,6 +151,16 @@ def test_a_pinned_goal_on_other_solutions_is_not_searched_for_and_not_changed(mo
     goal, info, same = ends.pick(given, pinned=True)
     assert not same and goal is given and ends.calls == 0
     assert info["goal"]["left"]["signs"] == "+--" and info["start"]["left"]["signs"] == "+-+" and not info["same"]
+
+
+@pytest.mark.parametrize("pinned", (True, False))
+def test_an_end_near_a_singularity_is_searched_for_as_given_and_named(monkeypatch, pinned):
+    ends = Ends(monkeypatch)
+    given = ends.goal("+--", "-++")
+    ends.start[ik_labels.WRIST_2] = 0.03  # the left wrist nearly straight: its sign says nothing
+    goal, info, search = ends.pick(given, pinned)
+    assert search and goal is given and ends.calls == 0 and not info["same"] and not info["goal_repicked"]
+    assert [(n["end"], n["arm"], n["measure"]) for n in info["near_singularity"]] == [("start", "left", "wrist")]
 
 
 def test_a_free_goal_moves_to_the_pair_on_the_starts_solutions(monkeypatch):

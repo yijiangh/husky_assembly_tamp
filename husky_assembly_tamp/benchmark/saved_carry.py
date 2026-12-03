@@ -54,7 +54,7 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
     drive = info.get("drive_in") or {}
     follow = info.get("follow_on") or {}
     station = drive.get("station")
-    start = (info.get("prm") or {}).get("start") or {}
+    start = (info.get("prm") or info.get("carry_search") or {}).get("start") or {}
     return {
         "format": CARRY_FORMAT, "process": process_name, "action": record["action"], "movement": movement,
         "robot": robot, "joint_names": list(trajectory["joint_names"]),

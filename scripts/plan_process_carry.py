@@ -7,7 +7,10 @@ the bars built so far and the halves on them, a support robot where the
 process places one; the bar carry is planned from a derived start to the
 authored goal with ``plan_constrained_dual_arm``, on a roadmap precomputed
 for the bar (``--cdfm-backend prm``) or with the task-space BiRRT
-(``--cdfm-backend birrt``).
+(``--cdfm-backend birrt``). With ``--starts-file`` the BiRRT starts from a loading posture too
+(``motion_planner/carry_search.py``): it picks one among the file's loading poses, then a grid of them, checks the
+drive in (``--station``) and the insert and retreat as the roadmap backend does, and ``--max-time`` is its whole
+budget for finding the path.
 
 Run from the repository root::
 
@@ -81,6 +84,7 @@ from husky_assembly_tamp.benchmark.process_export import (  # noqa: E402
     default_plans_dir,
     goal_joints,
     goal_link_poses,
+    home_joints,
     is_process_folder,
     jointing_action,
     pose_lists,
@@ -91,6 +95,7 @@ from husky_assembly_tamp.benchmark.process_export import (  # noqa: E402
 )
 from husky_assembly_tamp.motion_planner import api  # noqa: E402
 from husky_assembly_tamp.motion_planner import ssik_ik  # noqa: E402
+from husky_assembly_tamp.motion_planner.carry_search import PAIR_TIMES, grid_poses, plan_carry as plan_birrt_carry  # noqa: E402
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.smooth import (  # noqa: E402
     DEFAULT_ROUND_RADIUS,
     DEFAULT_ROUND_TOLERANCE,
@@ -154,8 +159,9 @@ def follow_on_summary(follow: Optional[FollowOn], names: Sequence[str], confs, i
     """
     if follow is None:
         return None
+    searched = (info or {}).get("prm") or (info or {}).get("carry_search") or {}
     summary: Dict[str, Any] = {"insert": follow.insert.id, "retreat": follow.retreat.id,
-                               "rejected": ((info or {}).get("prm") or {}).get("goals_rejected", [])}
+                               "rejected": searched.get("goals_rejected", [])}
     if confs is not None:
         end = np.asarray(confs[-1], dtype=float)
         off = end - np.asarray(authored, dtype=float)
@@ -211,6 +217,7 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         "path_arrives_on": info.get("path_arrives_on"),
         # The found path checked once more by compas_fab, and the steps dropped for moving its end.
         "final_check": info.get("final_check"), "end_check": info.get("end_check"),
+        "dense_check": info.get("dense_check"),
         # The time after the roadmap's answer: repair, smoothing, corner rounding.
         "post": {"smooth": _plain(info.get("smooth_profile")), "round": _plain(info.get("round_profile")),
                  "densify": _plain(info.get("densify_profile")),
@@ -220,6 +227,8 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
                    if isinstance(value, (int, float, str, bool)) or key == "extend_stop_reasons"},
         # The roadmap backend: route, tolerance, counters and time per phase.
         "prm": info.get("prm"),
+        # The BiRRT from a loading posture: the candidates, the searches, the refusals and time per phase.
+        "carry_search": info.get("carry_search"),
     }
     write_json_atomic(path, summary)
     print(f"[save] plan summary -> {path}")
@@ -398,6 +407,44 @@ def print_round_summary(profile: Optional[dict]) -> None:
         print(f"  [!] corners not rounded, the path is as planned: {profile.get('reason')}")
 
 
+def plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed, prm_options, follow, drive):
+    """``plan_constrained_dual_arm`` as the command line asks for it: the roadmap, or the BiRRT with a start it is
+    given or walks back to from the goal."""
+    return api.plan_constrained_dual_arm(
+        planner, state,
+        active_bar_id=action.bar,
+        goal_conf=goal_conf,
+        goal_ee_frames=goal_frames,
+        position_res=args.cdfm_position_res,
+        rotation_res=args.cdfm_rotation_res,
+        max_time=args.max_time,
+        max_iterations=args.max_iterations,
+        max_attempts=args.max_attempts,
+        use_birrt=True,
+        derive_start=seed is None,
+        random_seed=args.seed,
+        start_home_anchor=None if args.cdfm_home_anchor == "all" else args.cdfm_home_anchor,
+        backend=args.cdfm_backend,
+        prm_options=prm_options,
+        round_corners=round_options(args),
+        goal_accept=follow if args.cdfm_backend == "prm" else None,
+        start_accept=drive,
+    )
+
+
+def loading_poses_for(args) -> List[Any]:
+    """The loading poses the BiRRT may start from, in the order tried: ``--starts-file``'s, then the class grid.
+
+    Returns:
+        List[Any]: ``(name, poses)`` groups (``carry_search.plan_carry``), only of ``--cdfm-home-anchor``'s class.
+    """
+    with open(args.starts_file, "r", encoding="utf-8") as handle:
+        listed = [{**pose, "source": "file"} for pose in json.load(handle)["starts"]]
+    groups = [("starts file", listed), ("class grid", grid_poses(args.prm_walk_grid_step))]
+    return [(name, [pose for pose in poses if args.cdfm_home_anchor in ("all", pose["carry"])])
+            for name, poses in groups]
+
+
 def plan_carry(args) -> int:
     """Plan the carry of one bar and save what came out.
 
@@ -504,13 +551,13 @@ def plan_carry(args) -> int:
     drive = None
     if seed is not None:
         print("[plan] the start is fixed: no drive-in check (it was made when the carry was planned)")
-    elif args.cdfm_backend == "prm" and args.station is not None and not args.no_drive_in:
+    elif (args.cdfm_backend == "prm" or args.starts_file) and args.station is not None and not args.no_drive_in:
         station = [args.station[0], args.station[1], float(np.radians(args.station[2]))]
         drive = DriveIn(process, args.bar, names, station, base=base, time_limit=args.drive_time_limit,
                         log=lambda line: print(line[:200]))
         print(f"[plan] the start must be a loading posture the base can drive in with from the station at "
               f"({args.station[0]:.2f}, {args.station[1]:.2f}) m, {args.station[2]:.0f} deg")
-    elif args.cdfm_backend == "prm":
+    elif args.cdfm_backend == "prm" or args.starts_file:
         print("[plan] ! loading postures are NOT checked for the drive in (no --station, or --no-drive-in)")
     authored = goal_joints(movement, robot, names)
     if prm_options and goal_frames is not None:
@@ -527,26 +574,19 @@ def plan_carry(args) -> int:
     plan_t0 = time.time()
     with mirror.lend() as planner:
         state = mirror.state
-        confs, info = api.plan_constrained_dual_arm(
-            planner, state,
-            active_bar_id=action.bar,
-            goal_conf=goal_conf,
-            goal_ee_frames=goal_frames,
-            position_res=args.cdfm_position_res,
-            rotation_res=args.cdfm_rotation_res,
-            max_time=args.max_time,
-            max_iterations=args.max_iterations,
-            max_attempts=args.max_attempts,
-            use_birrt=True,
-            derive_start=seed is None,
-            random_seed=args.seed,
-            start_home_anchor=None if args.cdfm_home_anchor == "all" else args.cdfm_home_anchor,
-            backend=args.cdfm_backend,
-            prm_options=prm_options,
-            round_corners=round_options(args),
-            goal_accept=follow if args.cdfm_backend == "prm" else None,
-            start_accept=drive,
-        )
+        if args.cdfm_backend == "birrt" and args.starts_file:
+            # * The BiRRT from a loading posture it picks: the file's loading poses, then the class grid.
+            home = home_joints(process, args.bar, robot)
+            confs, info = plan_birrt_carry(
+                planner, state, active_bar_id=action.bar, goal_ee_frames=goal_frames,
+                loading_poses=loading_poses_for(args), home_conf=[float(home[name]) for name in names],
+                goal_accept=follow, start_accept=drive, max_time=args.max_time,
+                pair_times=[float(t) for t in args.pair_times.split(",")], random_seed=args.seed,
+                position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
+                round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg)
+        else:
+            confs, info = plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed,
+                                                 prm_options, follow, drive)
         plan_s = time.time() - plan_t0
         summary = save_plan_info(
             plan_info_path(solved), movement.id, args.cdfm_backend, plan_s, confs, info, args.base_shift, args.goal,
@@ -602,7 +642,9 @@ def plan_carry(args) -> int:
         if args.write_solution:
             print(f"[save] process solution -> {write_process_solution(process, action, record)}")
         if args.save_carry:
-            kept = write_carry(prm_options["roadmap_dir"], carry_from_plan(record, summary, problem_name))
+            carry_dir = args.carry_dir or prm_options["roadmap_dir"]
+            os.makedirs(carry_dir, exist_ok=True)
+            kept = write_carry(carry_dir, carry_from_plan(record, summary, problem_name))
             print(f"[save] the roadmap's carry -> {kept}")
 
         if not args.no_plot:
@@ -648,7 +690,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-follow-on", action="store_true",
                         help="with --goal frames on the roadmap: take any end posture, without checking that the "
                              "insert and the retreat can be planned from it")
-    parser.add_argument("--max-time", type=float, default=DEFAULT_MAX_TIME_S, help="BiRRT time budget (s)")
+    parser.add_argument("--max-time", type=float, default=DEFAULT_MAX_TIME_S,
+                        help="BiRRT time budget (s); with --starts-file, for all its searches and checks together")
+    parser.add_argument("--starts-file", default="",
+                        help="with the BiRRT: start from a loading posture, picked among this file's loading poses "
+                             "(a starts file of prm_carry_search.py, or asset/carry_poses.json) and then a grid of "
+                             "them, instead of walking back from the goal")
+    parser.add_argument("--pair-times", default=",".join(f"{limit:g}" for limit in PAIR_TIMES),
+                        help="with --starts-file: the time limit of one search, round by round (s)")
+    parser.add_argument("--dense-check-step-deg", type=float, default=0.1,
+                        help="with --starts-file: check the finished path between its rows at this joint step, as "
+                             "the roadmap backend does (0: off)")
+    parser.add_argument("--carry-dir", default="",
+                        help="where --save-carry puts carry.json (default: the roadmap's folder)")
     parser.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS, help="BiRRT iteration cap")
     parser.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS, help="BiRRT restarts")
     parser.add_argument("--cdfm-position-res", type=float, default=DEFAULT_CDFM_POSITION_RES,
@@ -718,8 +772,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
     if not args.save_dir:
         args.save_dir = default_plans_dir(args.process_dir, args.prm_root or os.environ.get("HUSKY_BENCH_ROOT"))
-    if args.save_carry and (args.cdfm_backend != "prm" or args.start_from or args.base_shift):
-        print("[X] --save-carry keeps a roadmap plan made at the planned base with a derived start.")
+    by_roadmap = args.cdfm_backend == "prm"
+    if args.save_carry and (not (by_roadmap or (args.starts_file and args.carry_dir)) or args.start_from
+                            or args.base_shift):
+        print("[X] --save-carry keeps a plan made at the planned base from a loading posture: the roadmap's, or "
+              "the BiRRT's with --starts-file and --carry-dir.")
+        return 1
+    if args.starts_file and (by_roadmap or args.start_from or args.goal != "frames"):
+        print("[X] --starts-file is for the BiRRT with --goal frames and without --start-from.")
         return 1
     try:
         parse_base_shift(args.base_shift)

@@ -1786,7 +1786,7 @@ def plan_constrained_dual_arm(
         # ! (_unless_end_moved), so the path ends where the search ended it.
         if enable_smoothing and path_confs is not None:
             smooth_profile: Dict[str, Any] = {}
-            found = (path_poses, path_confs)
+            found, smooth_start = (path_poses, path_confs), perf_counter()
             path_poses, path_confs = smooth_dual_arm_pose_path(
                 path_poses=path_poses,
                 path_confs=path_confs,
@@ -1802,6 +1802,7 @@ def plan_constrained_dual_arm(
                 random_seed=random_seed,
                 profile_out=smooth_profile,
             )
+            smooth_profile["wall_s"] = perf_counter() - smooth_start
             info["smooth_profile"] = smooth_profile
             info["path_poses"] = path_poses
             path_poses, path_confs = _unless_end_moved(info, "smoothing", found, (path_poses, path_confs),

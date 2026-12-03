@@ -1097,6 +1097,9 @@ def plan_free_dual_arm(
 
 #: A step after the search may move the path's last joints this far (radians): solver noise, far under one step.
 END_TOLERANCE_RAD = 1e-3
+#: Each step after the search: its report in a plan's info, and what that report says once the step is dropped.
+_STEP_PROFILES = {"smoothing": ("smooth_profile", {}), "round_corners": ("round_profile", {"rounded": False}),
+                  "densify": ("densify_profile", {"split": 0, "added": 0})}
 
 
 def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], after: Tuple[Any, Any],
@@ -1104,8 +1107,8 @@ def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], 
     """A path after a post-processing step, or the path before it when the step moved the end off the goal joints.
 
     Args:
-        info (Dict[str, Any]): the plan's info; a dropped step is named in ``info["end_check"]["dropped"]`` and
-            ``info["path_poses"]`` set back.
+        info (Dict[str, Any]): the plan's info; a dropped step is named in ``info["end_check"]["dropped"]``, its
+            report (``_STEP_PROFILES``) says ``dropped`` with the ``reason``, and ``info["path_poses"]`` is set back.
         step (str): the step's name, for the record.
         before (Tuple[Any, Any]): the poses and joints handed to the step; their end is the one to keep.
         after (Tuple[Any, Any]): the poses and joints the step returned.
@@ -1123,6 +1126,9 @@ def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], 
     if moved <= END_TOLERANCE_RAD:
         return after
     check["dropped"].append({"step": step, "moved_rad": moved})
+    key, undone = _STEP_PROFILES[step]
+    if key in info:
+        info[key].update(undone, dropped=True, reason="moved the path's end")
     info["path_poses"] = before[0]
     return before
 

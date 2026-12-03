@@ -143,6 +143,36 @@ def test_a_smoothing_that_moves_the_end_is_dropped(monkeypatch, pinned):
     assert len(confs) == 3 and info["end_check"]["dropped"] == [] and len(info["path_poses"]) == 3
 
 
+def test_a_dropped_step_says_so_in_its_own_report(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    moved = wiring.picked.copy()
+    moved[3] += 0.4
+    wiring.smoothed = path_between(wiring.start, moved, rows=3)
+
+    def rounded(path_poses, path_confs, *, profile_out, **_kwargs):
+        profile_out.update(rounded=True, reason=None, radii=[0.05], rounds=1, wall_s=0.0)
+        return path_between(wiring.start, moved, rows=5)
+
+    def densified(path_poses, path_confs, *, profile_out, **_kwargs):
+        profile_out.update(split=1, kept=2, added=1)
+        return path_between(wiring.start, moved, rows=5)
+
+    monkeypatch.setattr(smooth, "round_dual_arm_pose_path", rounded)
+    monkeypatch.setattr(smooth, "densify_dual_arm_path", densified)
+    confs, info = wiring.plan(pinned=True, round_corners={}, densify_step=0.1)
+    assert len(confs) == 4 and np.allclose(confs[-1], wiring.picked)
+    assert [entry["step"] for entry in info["end_check"]["dropped"]] == ["smoothing", "round_corners", "densify"]
+    for key in ("smooth_profile", "round_profile", "densify_profile"):
+        assert info[key]["dropped"] and info[key]["reason"] == "moved the path's end"
+    assert not info["round_profile"]["rounded"] and info["densify_profile"]["added"] == 0
+    # A step kept says nothing of the sort.
+    wiring.smoothed = None
+    monkeypatch.setattr(smooth, "densify_dual_arm_path", lambda poses, confs, *, profile_out, **_kwargs: (
+        profile_out.update(split=0, kept=3, added=0) or (poses, confs)))
+    confs, info = wiring.plan(pinned=True, densify_step=0.1)
+    assert "dropped" not in info["smooth_profile"] and "dropped" not in info["densify_profile"]
+
+
 def test_a_smoothing_that_ends_a_whole_turn_away_is_kept_only_for_a_goal_given_as_poses(monkeypatch):
     wiring = Wiring(monkeypatch)
     turned = wiring.picked.copy()

@@ -3897,14 +3897,14 @@ def plan_pose_birrt(
                 def _stitch_backward(seed_conf_at_goal):
                     """Rebuild the start-side joint configs by re-IK'ing from the goal branch.
 
-                    Walks the start-side poses in reverse (goal_root -> start)
+                    Walks the start-side poses in reverse (seam -> start)
                     warm-started from ``seed_conf_at_goal``, then reverses the
                     result into path order and checks the start endpoint agrees
                     with the tree's start config.
 
                     Args:
-                        seed_conf_at_goal (FullConf): the goal-branch config to
-                            start the backward solve from.
+                        seed_conf_at_goal (FullConf): the goal tree's config at
+                            the seam, to start the backward solve from.
 
                     Returns:
                         Optional[List[FullConf]]: the start-side configs in path
@@ -3948,19 +3948,21 @@ def plan_pose_birrt(
 
                 # Try forward stitch (rebuild goal side from start-side seam conf)
                 stitched_goal = _stitch_forward(start_side_confs_raw[-1])
+                # ! The goal side was solved again from the start's side: it must end on the goal's own joints,
+                # ! on the same whole turns, not on another posture at the goal pose.
+                if stitched_goal is not None and joint_step_exceeds_threshold(
+                        (start_side_confs_raw + stitched_goal)[-1], confs_b[id(nodes_b[0])],
+                        joint_continuity_threshold_rad):
+                    extend_stop_reasons["stitch_goal_mismatch"] += 1
+                    stitched_goal = None
                 if stitched_goal is not None:
                     path_confs = start_side_confs_raw + stitched_goal
                 else:
-                    # Fallback: rebuild START side from goal-root branch.
-                    if goal_side_confs_raw:
-                        seed_goal = goal_side_confs_raw[-1]  # goal_root conf
-                    else:
-                        seed_goal = np.asarray(goal_conf, dtype=float)
-                    rebuilt_start = _stitch_backward(seed_goal)
+                    # Fallback: rebuild the START side from the goal tree's joints at the seam (the walk's first
+                    # pose is the seam), so the rebuilt side runs on into the goal side.
+                    rebuilt_start = _stitch_backward(np.asarray(confs_b[id(goal_side_nodes_rev[0])], dtype=float))
                     if rebuilt_start is None:
                         continue
-                    # rebuilt_start[-1] is at the seam pose, on goal branch -> continuous with goal_side_confs_raw.
-                    # Seam continuity is guaranteed since both end at goal-side branch.
                     path_confs = rebuilt_start + list(goal_side_confs_raw)
 
             update_debug_tree(

@@ -1,0 +1,89 @@
+"""Checks for how the bar-space BiRRT joins its two trees into one joint path (``core.plan_pose_birrt``).
+
+No robot: the dual-arm IK is replaced by a stand-in with two solutions per bar pose. Its joints are the bar's position
+times SCALE, and one joint that is +OFFSET or -OFFSET (the two solutions), the nearer to the seed winning.
+Run with::
+
+    .venv/bin/python -m pytest benchmark/tests/test_birrt_joining.py -q
+"""
+from __future__ import annotations
+
+import numpy as np
+
+from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
+
+IDENTITY = (0.0, 0.0, 0.0, 1.0)
+START, GOAL = ((0.0, 0.0, 1.0), IDENTITY), ((1.0, 0.0, 1.0), IDENTITY)
+SCALE, OFFSET, BRANCH = 1.0, 1.0, 3
+GATE = core.DEFAULT_JOINT_CONTINUITY_THRESHOLD_RAD
+
+
+def joints_of(pose, solution: int, spread=lambda x: 1.0) -> np.ndarray:
+    """The stand-in's joints at a bar pose on solution -1 or +1; ``spread`` scales how far apart the two are."""
+    conf = np.zeros(12)
+    conf[:3] = SCALE * np.asarray(pose[0], dtype=float)
+    conf[BRANCH] = solution * OFFSET * spread(float(pose[0][0]))
+    return conf
+
+
+def fake_ik(spread=lambda x: 1.0):
+    """Stands in for ``solve_dual_arm_pose_ik``: of the two solutions the nearer to the seed, -1 on a tie."""
+    def solve(*, bar_pose, seed_conf, **_kwargs):
+        return min((joints_of(bar_pose, solution, spread) for solution in (-1, 1)),
+                   key=lambda conf: abs(conf[BRANCH] - seed_conf[BRANCH]))
+    return solve
+
+
+def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None):
+    """One search straight between the two poses (each tree always aims at the other's root)."""
+    monkeypatch.setattr(core, "solve_dual_arm_pose_ik", fake_ik(spread))
+    profile = {}
+    context = dict.fromkeys(("robot", "arm_joints", "tool_link_left", "tool_link_right", "grasp_bar_from_left",
+                             "grasp_bar_from_right"))
+    poses, confs = core.plan_pose_birrt(
+        robot=0, bar_body=0, obstacle_bodies=[], start_pose=START, goal_pose=GOAL, start_conf=start_conf,
+        goal_conf=goal_conf, goal_sample_prob=1.0, position_res=0.01, rotation_res=0.025, random_seed=0,
+        max_iterations=4, max_attempts=1, enable_ik=True, ik_context=context, joint_collision_fn=collides,
+        joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile)
+    return poses, confs, profile
+
+
+def assert_joined(confs, start_conf, goal_conf):
+    """The path runs from the start's joints to the goal's, every step inside the gate."""
+    assert np.allclose(confs[0], start_conf) and np.allclose(confs[-1], goal_conf)
+    assert np.max(np.abs(np.diff(np.asarray(confs), axis=0))) <= GATE
+
+
+def test_a_path_that_would_end_on_another_goal_posture_is_refused(monkeypatch):
+    # * The ends are on different solutions everywhere: the start's side reaches the goal pose on its own solution,
+    # * a whole OFFSET * 2 from the goal joints asked for.
+    poses, confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, 1))
+    assert poses is None and confs is None
+    assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1
+    assert profile["extend_stop_reasons"]["stitch_endpoint_mismatch"] >= 1
+
+
+def test_the_goal_side_is_kept_when_the_start_side_can_be_solved_again_from_the_seam(monkeypatch):
+    # * The two solutions are one at the start and part over the first 40 cm. The start's tree takes solution -1,
+    # * which collides past x = 0.6; the goal's tree, on +1, comes to meet it there.
+    spread = lambda x: float(np.clip((x - 0.2) / 0.2, 0.0, 1.0))  # noqa: E731
+    start_conf, goal_conf = joints_of(START, 1, spread), joints_of(GOAL, 1, spread)
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, spread,
+                                 collides=lambda conf: conf[BRANCH] < 0.0 and conf[0] > 0.6 * SCALE)
+    assert poses is not None and len(poses) == len(confs) == 101
+    assert_joined(confs, start_conf, goal_conf)
+    # The seam is mid-way: the backward walk started from the goal tree's joints there, not from the goal's.
+    assert profile["extend_stop_reasons"]["stitch_collision"] == 1
+    assert "stitch_continuity_fail" not in profile["extend_stop_reasons"]
+    assert all(conf[BRANCH] >= 0.0 for conf in confs)
+
+
+def test_a_goal_side_solved_again_off_the_goal_joints_falls_back_to_the_goal_tree(monkeypatch):
+    # * As above without the collision: the start's tree walks to the goal pose on solution -1. That path is
+    # * refused, and the start side is solved again from the goal's joints.
+    spread = lambda x: float(np.clip((x - 0.2) / 0.2, 0.0, 1.0))  # noqa: E731
+    start_conf, goal_conf = joints_of(START, 1, spread), joints_of(GOAL, 1, spread)
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, spread)
+    assert poses is not None
+    assert_joined(confs, start_conf, goal_conf)
+    assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == 1

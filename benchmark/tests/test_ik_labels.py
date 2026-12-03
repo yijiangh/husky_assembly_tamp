@@ -172,6 +172,19 @@ def test_an_end_near_a_singularity_is_searched_for_as_given_and_named(monkeypatc
     assert [(n["end"], n["arm"], n["measure"]) for n in info["near_singularity"]] == [("start", "left", "wrist")]
 
 
+def test_an_end_near_a_singularity_does_not_hide_a_clear_difference_on_the_other_arm(monkeypatch):
+    # * The start's left wrist is nearly straight; the goal's right arm has its shoulder and elbow clearly flipped.
+    ends = Ends(monkeypatch)
+    given = ends.goal("+-+", "+-+")
+    ends.start[ik_labels.WRIST_2] = 0.03
+    assert ik_labels.clear_differences(ends.start, given) == [{"arm": "right", "measure": "shoulder"},
+                                                              {"arm": "right", "measure": "elbow"}]
+    goal, info, search = ends.pick(given, pinned=True)
+    assert not search and goal is given and info["goal_on_start_solutions"]["joints"] is not None
+    goal, info, search = ends.pick(given, pinned=False)
+    assert search and info["goal_repicked"] and ik_labels.same_solutions(ends.start, goal)
+
+
 def test_a_free_goal_moves_to_the_pair_on_the_starts_solutions(monkeypatch):
     ends = Ends(monkeypatch)
     goal, info, same = ends.pick(ends.goal("+--", "--+"), pinned=False)

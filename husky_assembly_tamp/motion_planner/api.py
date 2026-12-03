@@ -530,8 +530,9 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
     """The goal posture on the start's IK solutions (``ik_labels``), and both ends' labels.
 
     A goal that already is on them comes back as given. Otherwise, unless the caller pinned the goal joints, the goal
-    pose's branch pair with the start's labels on both arms is taken when it is collision-free. With an end near a
-    singularity the labels say nothing (``ik_labels.SINGULAR_MARGINS``): the goal is searched for as given.
+    pose's branch pair with the start's labels on both arms is taken when it is collision-free. A measure near a
+    singularity at either end says nothing (``ik_labels.SINGULAR_MARGINS``): when every difference lies on such a
+    measure, the goal is searched for as given (``ik_labels.clear_differences``).
 
     A refusal carries that pair, or why there is none, as ``goal_on_start_solutions``
     (:func:`_pair_on_start_solutions`): a caller with a pinned goal can plan again to its ``joints``.
@@ -550,13 +551,14 @@ def _goal_on_start_solution(planner, start_state, joint_names_12, scene, start_c
     Returns:
         Tuple[np.ndarray, dict, bool]: the goal to plan to, the ends' labels (``start``, ``goal``, ``same``,
         ``goal_repicked``, and ``near_singularity``: which end's arm and measure, mostly none), and whether to
-        search: both ends on the same solutions, or one too near a singularity to tell.
+        search: both ends on the same solutions, or no difference that is clear at both ends.
     """
     near = [{"end": end, **found} for end, conf in (("start", start_conf), ("goal", goal_conf))
             for found in ik_labels.near_singularity(conf)]
     ends = {"start": ik_labels.labels_info(start_conf), "goal": ik_labels.labels_info(goal_conf),
             "same": ik_labels.same_solutions(start_conf, goal_conf), "goal_repicked": False, "near_singularity": near}
-    if ends["same"] or near:
+    # A difference on a measure near a singularity at either end says nothing; one clear difference is a mismatch.
+    if ends["same"] or not ik_labels.clear_differences(start_conf, goal_conf):
         return goal_conf, ends, True
     found = _pair_on_start_solutions(planner, start_state, joint_names_12, scene, start_conf, world_from_bar_goal,
                                      check_collision)
@@ -1306,9 +1308,11 @@ def plan_constrained_dual_arm(
     searched: ``failure_reason`` is ``ends_on_different_ik_solutions``, and
     ``info["ik_solutions"]["goal_on_start_solutions"]`` holds the goal pose's
     ``joints`` on the start's solutions (to plan to instead of a refused
-    ``goal_conf``), or None with the ``reason`` there are none. An end
-    too near a singularity for its label to be trusted is never refused: it
-    is searched for as given and named in ``info["ik_solutions"]["near_singularity"]``.
+    ``goal_conf``), or None with the ``reason`` there are none. A
+    difference on a measure too near a singularity at either end to be
+    trusted is never refused: when all differences are such, the goal is
+    searched for as given; the measures are named in
+    ``info["ik_solutions"]["near_singularity"]``.
     A goal posture ``derive_start`` picks is put on the whole turns with the
     most room to the joint limits; a start from ``start_state`` is never
     changed, its joints within 5 degrees of a limit are reported as

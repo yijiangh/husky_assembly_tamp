@@ -12,7 +12,8 @@ joined through a singularity. The elbow and wrist_2 joints range past half a tur
 label (its sign follows from it), as the same sign a whole turn away is as far.
 
 ! The measures are an ideal UR's and the arms are calibrated: a measure under its ``SINGULAR_MARGINS`` says nothing
-! about the solution (:func:`near_singularity`), so nothing may be refused on such a label.
+! about the solution (:func:`near_singularity`), so nothing may be refused on such a measure
+! (:func:`clear_differences`).
 """
 from __future__ import annotations
 
@@ -52,6 +53,13 @@ class ArmLabel:
     def near_singularity(self) -> List[str]:
         """The measures (``MEASURES``) under their margin: this label is not to be trusted when there is one."""
         return [name for name, value, margin in zip(MEASURES, self.measures, SINGULAR_MARGINS) if abs(value) < margin]
+
+    def clear_differences(self, other: "ArmLabel") -> List[str]:
+        """The measures (``MEASURES``) on which the two are other solutions, each over its margin at both ends."""
+        own = (self.signs[0], *self.half_turns)
+        theirs = (other.signs[0], *other.half_turns)
+        unsure = set(self.near_singularity()) | set(other.near_singularity())
+        return [name for name, a, b in zip(MEASURES, own, theirs) if a != b and name not in unsure]
 
     def to_dict(self) -> Dict[str, Any]:
         """The label as plain data, for a plan's info."""
@@ -97,6 +105,15 @@ def same_solutions(conf_a: Sequence[float], conf_b: Sequence[float], artifact_se
     """Whether two twelve-joint postures are the same IK solution on both arms."""
     a, b = conf_labels(conf_a, artifact_set), conf_labels(conf_b, artifact_set)
     return all(a[arm].same_solution(b[arm]) for arm in a)
+
+
+def clear_differences(conf_a: Sequence[float], conf_b: Sequence[float],
+                      artifact_set: Optional[str] = None) -> List[Dict[str, str]]:
+    """Where two twelve-joint postures are clearly other IK solutions, each as ``{"arm", "measure"}``: the measures
+    that differ and are over their margin at both ends. None means the same solutions, or that each difference lies on
+    a measure too near a singularity to tell."""
+    a, b = conf_labels(conf_a, artifact_set), conf_labels(conf_b, artifact_set)
+    return [{"arm": arm, "measure": name} for arm in a for name in a[arm].clear_differences(b[arm])]
 
 
 def near_singularity(conf12: Sequence[float], artifact_set: Optional[str] = None) -> List[Dict[str, Any]]:

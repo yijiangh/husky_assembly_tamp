@@ -55,4 +55,5 @@ def test_a_fixed_start_at_a_limit_is_reported_with_the_roomier_turn():
     assert api._start_near_limits(np.zeros(12), names) == []
     # The picked goal's turns: the wrist moves a whole turn, the rest stays.
     moved = api._on_roomiest_turns(start)
-    assert moved[9] == pytest.approx(start[9] + 2.0 * np.pi) and np.array_equal(np.delete(moved, 9), np.delete(start, 9))
+    assert moved[9] == pytest.approx(start[9] + 2.0 * np.pi)
+    assert np.array_equal(np.delete(moved, 9), np.delete(start, 9))

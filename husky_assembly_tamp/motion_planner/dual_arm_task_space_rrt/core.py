@@ -3651,9 +3651,14 @@ def plan_pose_birrt(
     debug_tree_out: Optional[Dict] = None,
     recorder: Optional[SearchRecorder] = None,
     endpoint_collision_fn: Optional[Callable[[FullConf], bool]] = None,
+    goal_turns_free: bool = False,
     **_unused_kwargs: Any,
 ) -> Tuple[Optional[List[PoseLike]], Optional[List[FullConf]]]:
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
+
+    A path ends on ``goal_conf``; with ``goal_turns_free`` it may also end on
+    the same posture with joints whole turns away (for a goal the caller gave
+    as poses, not as joints).
 
     ``endpoint_collision_fn`` is asked about the start and the goal joints as
     well as ``joint_collision_fn``: a fast search check does not see two
@@ -3978,11 +3983,13 @@ def plan_pose_birrt(
                 stitched_goal = _stitch_forward(start_side_confs_raw[-1])
                 # ! The goal side was solved again from the start's side: it must end on the goal's own joints,
                 # ! on the same whole turns, not on another posture at the goal pose.
-                if stitched_goal is not None and joint_step_exceeds_threshold(
-                        (start_side_confs_raw + stitched_goal)[-1], confs_b[id(nodes_b[0])],
-                        joint_continuity_threshold_rad):
-                    extend_stop_reasons["stitch_goal_mismatch"] += 1
-                    stitched_goal = None
+                if stitched_goal is not None:
+                    end, wanted = (start_side_confs_raw + stitched_goal)[-1], confs_b[id(nodes_b[0])]
+                    if goal_turns_free:
+                        wanted = wanted + 2.0 * np.pi * np.round((end - wanted) / (2.0 * np.pi))
+                    if joint_step_exceeds_threshold(end, wanted, joint_continuity_threshold_rad):
+                        extend_stop_reasons["stitch_goal_mismatch"] += 1
+                        stitched_goal = None
                 if stitched_goal is not None:
                     path_confs = start_side_confs_raw + stitched_goal
                 else:

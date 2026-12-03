@@ -1209,7 +1209,10 @@ def plan_constrained_dual_arm(
     A goal posture ``derive_start`` picks is put on the whole turns with the
     most room to the joint limits; a start from ``start_state`` is never
     changed, its joints within 5 degrees of a limit are reported as
-    ``info["start_near_limit"]``.
+    ``info["start_near_limit"]``. A path to ``goal_ee_frames`` may end on the
+    picked goal posture with joints whole turns away
+    (``info["goal_whole_turns"]``); a path to ``goal_conf`` ends on exactly
+    those joints.
 
     Exactly one of ``goal_conf`` (12-vec / Configuration) or
     ``goal_ee_frames`` (dict ``{'left': Frame, 'right': Frame}``) must be
@@ -1596,6 +1599,8 @@ def plan_constrained_dual_arm(
             ik_context=ik_context,
             joint_collision_fn=search_collision_fn,
             endpoint_collision_fn=joint_collision_fn,
+            # Goal poses, not goal joints: the same posture with a joint a whole turn away is as good an end.
+            goal_turns_free=goal_conf is None,
             feature_points=feature_points,
             position_res=position_res,
             rotation_res=rotation_res,
@@ -1617,6 +1622,10 @@ def plan_constrained_dual_arm(
             info["failure_reason"] = planner_profile.get("outcome", "rrt_failed")
             planner.set_robot_cell_state(start_state)
             return None, info
+        if path_confs is not None and goal_conf is None:
+            # Whole turns between where the path ends and the goal joints picked, joint by joint (mostly none).
+            turns = np.round((np.asarray(path_confs[-1], dtype=float) - goal_conf_arr) / (2.0 * np.pi))
+            info["goal_whole_turns"] = [int(turn) for turn in turns]
         if joint_collision_fn is not None and path_confs is not None:
             # * The found path, checked once more by compas_fab: the search's check is not the one the cell is
             # * judged by.

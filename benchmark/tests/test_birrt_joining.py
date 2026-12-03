@@ -34,7 +34,7 @@ def fake_ik(spread=lambda x: 1.0):
     return solve
 
 
-def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None):
+def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None, **options):
     """One search straight between the two poses (each tree always aims at the other's root)."""
     monkeypatch.setattr(core, "solve_dual_arm_pose_ik", fake_ik(spread))
     profile = {}
@@ -44,7 +44,7 @@ def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None
         robot=0, bar_body=0, obstacle_bodies=[], start_pose=START, goal_pose=GOAL, start_conf=start_conf,
         goal_conf=goal_conf, goal_sample_prob=1.0, position_res=0.01, rotation_res=0.025, random_seed=0,
         max_iterations=4, max_attempts=1, enable_ik=True, ik_context=context, joint_collision_fn=collides,
-        joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile)
+        joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile, **options)
     return poses, confs, profile
 
 
@@ -87,3 +87,17 @@ def test_a_goal_side_solved_again_off_the_goal_joints_falls_back_to_the_goal_tre
     assert poses is not None
     assert_joined(confs, start_conf, goal_conf)
     assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == 1
+
+
+def test_a_goal_given_as_poses_may_be_reached_a_whole_turn_away(monkeypatch):
+    # * The goal joints sit a whole turn off where the start's side arrives (joint 5 does not depend on the pose).
+    start_conf, goal_conf = joints_of(START, -1), joints_of(GOAL, -1)
+    goal_conf[5] = 2.0 * np.pi
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf)
+    assert poses is None and profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, goal_turns_free=True)
+    assert poses is not None and np.allclose(confs[-1], joints_of(GOAL, -1))
+    assert "stitch_goal_mismatch" not in profile["extend_stop_reasons"]
+    # Another posture stays refused, whole turns or not.
+    poses, confs, profile = plan(monkeypatch, start_conf, joints_of(GOAL, 1), goal_turns_free=True)
+    assert poses is None and profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1

@@ -13,6 +13,9 @@ from types import SimpleNamespace
 import numpy as np
 import pybullet_planning as pp
 import pytest
+from compas.geometry import Frame
+from compas_fab.robots import RobotCellState
+from compas_robots import Configuration
 
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 from husky_assembly_tamp.motion_planner import api
@@ -226,3 +229,16 @@ def test_the_strict_contacts_plan_keeps_a_refusal_for_the_ends_solutions_or_whol
     confs, info = wiring.plan(pinned=True, strict_contacts=True)
     assert confs is None and info["failure_reason"] == "ends_on_different_ik_solutions"
     assert info["strict_contacts"] == {"allowances_removed": 1}
+
+
+def test_the_compas_fab_check_leaves_the_state_it_was_given_unchanged():
+    template = RobotCellState(Frame.worldXY(), Configuration.from_revolute_values([0.5] * 12, joint_names=NAMES),
+                              {}, {})
+    seen = []
+    planner = SimpleNamespace(
+        check_collision=lambda state, options: seen.append(list(state.robot_configuration.joint_values)))
+    collides = api._build_cfab_collision_fn(planner, template, NAMES)
+    for value in (0.1, 0.9):
+        assert not collides(np.full(12, value))
+    assert seen == [[0.1] * 12, [0.9] * 12]
+    assert list(template.robot_configuration.joint_values) == [0.5] * 12

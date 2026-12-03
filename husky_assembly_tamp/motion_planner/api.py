@@ -439,9 +439,9 @@ def _ssik_pair_goal_branch_with_home(
     return goal_conf_fallback
 
 
-#: A fixed start with a joint this close to a limit is reported (``info["start_near_limit"]``): the search has
-#: little room there, and the same posture a whole turn away may have had more.
-START_LIMIT_WARN_RAD = float(np.radians(5.0))
+#: A path end (the fixed start, the goal) with a joint this close to a limit is reported (``info["start_near_limit"]``,
+#: ``info["goal_near_limit"]``): little room there, and the same posture a whole turn away may have had more.
+NEAR_LIMIT_WARN_RAD = float(np.radians(5.0))
 
 
 def _on_roomiest_turns(conf12) -> np.ndarray:
@@ -453,16 +453,16 @@ def _on_roomiest_turns(conf12) -> np.ndarray:
 
 
 def _near_limits(conf12, joint_names_12) -> List[Dict[str, Any]]:
-    """The joints of a path's end within ``START_LIMIT_WARN_RAD`` of a limit: name, value and room in degrees, and
+    """The joints of a path's end within ``NEAR_LIMIT_WARN_RAD`` of a limit: name, value and room in degrees, and
     whether a whole turn away the same posture has more room."""
-    start, roomiest, found = np.asarray(conf12, dtype=float), _on_roomiest_turns(conf12), []
+    conf, roomiest, found = np.asarray(conf12, dtype=float), _on_roomiest_turns(conf12), []
     for arm, part in ssik_ik.ARM_SLICE.items():
-        for near in ssik_ik.joints_near_limits(start[part], joint_limits(arm), START_LIMIT_WARN_RAD):
+        for near in ssik_ik.joints_near_limits(conf[part], joint_limits(arm), NEAR_LIMIT_WARN_RAD):
             index = part.start + near["index"]
             found.append({"joint": joint_names_12[index], "value_deg": float(np.degrees(near["value"])),
                           "room_deg": float(np.degrees(near["room"])),
                           "roomier_turn_deg": (float(np.degrees(roomiest[index]))
-                                               if roomiest[index] != start[index] else None)})
+                                               if roomiest[index] != conf[index] else None)})
     return found
 
 

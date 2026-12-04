@@ -137,9 +137,10 @@ def _build_cfab_collision_fn(planner, template_state, joint_names_12):
     """Return a closure ``conf_12 -> bool`` (True == colliding).
 
     Uses ``planner.check_collision`` on one clone of ``template_state`` whose
-    arm joints are written on every call (compas_fab copies the state it is
-    handed, so a copy per call here only cost time), so ACM, attached tools,
-    and attached rigid bodies stay consistent.
+    arm joints are written on every call, so ACM, attached tools, and attached
+    rigid bodies stay consistent. compas_fab would copy the state it is handed
+    on every check (~25 ms of a ~40 ms check): the clone hands itself over
+    instead, as compas_fab only reads it.
 
     The closure also carries ``explain(conf_12)``, which reruns the check with
     the full report on and returns the colliding parts by name. It is meant to
@@ -151,6 +152,8 @@ def _build_cfab_collision_fn(planner, template_state, joint_names_12):
     cc_opts = {"verbose": False}
     explain_opts = {"verbose": False, "full_report": True}
     state = template_state.copy()
+    # ! Only this private clone: compas_fab keeps what ``copy`` returns as the client's latest state, joints and all.
+    state.copy = lambda: state
 
     def _at(conf_12):
         """The one state, at these joints."""

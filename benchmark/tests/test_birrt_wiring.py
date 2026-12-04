@@ -314,3 +314,16 @@ def test_the_compas_fab_check_leaves_the_state_it_was_given_unchanged():
         assert not collides(np.full(12, value))
     assert seen == [[0.1] * 12, [0.9] * 12]
     assert list(template.robot_configuration.joint_values) == [0.5] * 12
+
+
+def test_the_compas_fab_check_hands_over_one_state_that_compas_fab_does_not_copy_again():
+    template = RobotCellState(Frame.worldXY(), Configuration.from_revolute_values([0.5] * 12, joint_names=NAMES),
+                              {}, {})
+    handed = []
+    planner = SimpleNamespace(check_collision=lambda state, options: handed.append(state))
+    collides = api._build_cfab_collision_fn(planner, template, NAMES)
+    assert not collides(np.full(12, 0.1)) and not collides(np.full(12, 0.9))
+    # compas_fab calls ``copy`` on the state of every check: it gets the same private state back, at the new joints.
+    assert handed[0] is handed[1] is handed[0].copy() and handed[0] is not template
+    assert list(handed[0].robot_configuration.joint_values) == [0.9] * 12
+    assert template.copy() is not template

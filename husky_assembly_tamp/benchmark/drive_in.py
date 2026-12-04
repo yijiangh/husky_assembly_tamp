@@ -13,6 +13,7 @@ from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+import pybullet as p
 from scaffolding_assembly_core.geometry import shape_mesh
 from scaffolding_assembly_core.process.types import GROUND_PREFIX
 
@@ -94,7 +95,7 @@ class DriveIn:
         qx, qy, qz, qw = base_pose.orientation
         self.goal = (float(base_pose.position[0]), float(base_pose.position[1]),
                      math.atan2(2.0 * (qw * qz + qx * qy), 1.0 - 2.0 * (qy * qy + qz * qz)))
-        self.world = PlanningWorld()
+        self.world = _DriveWorld()
         self.asks, self.reused, self.seconds = 0, 0, 0.0
         self.refused: List[Dict[str, Any]] = []
         # Per posture asked (`_key`): the answer. Per accepted posture: its joints and which of `_paths` it drives.
@@ -247,6 +248,54 @@ class DriveIn:
     def close(self) -> None:
         """Close the world."""
         self.world.close()
+
+
+class _DriveWorld(PlanningWorld):
+    """The planning world asked many times about one scene: the same answers as `PlanningWorld`, sooner.
+
+    ! Only for a scene whose standing bodies and other robots never move between syncs, as `DriveIn` keeps it.
+    """
+
+    def __init__(self) -> None:
+        """Start empty, as `PlanningWorld`."""
+        super().__init__()
+        # Floor maps made so far, by the standing bodies in the world and the area asked about.
+        self._floors: Dict[tuple, np.ndarray] = {}
+
+    def floor_heights(self, own: str, low, cell: float, shape: Tuple[int, int], bottom: float) -> np.ndarray:
+        """As `PlanningWorld.floor_heights`, a map made before returned again: the arms' posture changes none."""
+        key = (own, tuple(self.mirror.obstacle_ids()), tuple(float(value) for value in low), float(cell),
+               tuple(shape), float(bottom))
+        if key not in self._floors:
+            self._floors[key] = super().floor_heights(own, low, cell, shape, bottom)
+        return self._floors[key]
+
+    def _hit(self, own: str, pose, margin: float) -> Optional[Tuple[str, str]]:
+        """As `PlanningWorld._hit`, a held body measured only against what its bounding box comes near."""
+        self._place(own, pose)
+        candidates = self._candidates(own, pose, margin)
+        keeping = self._keeping
+        close = keeping[2] if keeping is not None and keeping[0] == own else {}
+        # * Each object in `keeping` at its own margin (plus the same extra), as `PlanningWorld._hit`.
+        margins = [max(0.0, close[object_id] + margin - keeping[1]) if object_id in close else margin
+                   for object_id in candidates]
+        boxes = [self._footprints[object_id] for object_id in candidates]
+        client = self.mirror.client_id
+        for part in self._parts(own):
+            # * The robot against every candidate. A held body's box, (min x, min y, max x, max y) like a footprint:
+            # * each of its shapes is one PyBullet body without links.
+            box = None
+            if part != own:
+                low, high = zip(*(p.getAABB(body, physicsClientId=client) for body in self.mirror.body_ids(part)))
+                box = (min(v[0] for v in low), min(v[1] for v in low), max(v[0] for v in high), max(v[1] for v in high))
+            for object_id, own_margin, other in zip(candidates, margins, boxes):
+                # ! Boxes further apart than the margin along x or y: nothing of the two is within it.
+                if box is not None and (box[0] - other[2] > own_margin or other[0] - box[2] > own_margin
+                                        or box[1] - other[3] > own_margin or other[1] - box[3] > own_margin):
+                    continue
+                if self.mirror.collisions(part, own_margin, [object_id]):
+                    return part, object_id
+        return None
 
 
 def _key(conf12: Sequence[float]) -> Tuple[int, ...]:

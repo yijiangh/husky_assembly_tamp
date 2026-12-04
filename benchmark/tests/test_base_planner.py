@@ -257,6 +257,36 @@ def test_drive_in_scene_leaves_out_the_ground_and_what_is_overhead_and_allows_no
         drive.close()
 
 
+def test_drive_in_world_answers_as_the_planning_world_does(monkeypatch, model):
+    """The drive in's quicker world: every hit test as the plain one answers it, and a floor map made once."""
+    wall = Body("test/wall", box_geometry((0.1, 1.0, 0.5)), Pose((-0.8, -1.0, 0.25)), label="wall")
+    drive = _drive_in(monkeypatch, model, [POST, wall])
+    try:
+        drive._sync(ACROSS)
+        world, hits = drive.world, set()
+        for kept in ({}, {"test/post": 0.01}):
+            with world.keeping(ROBOT, NARROW_MARGIN, kept):
+                for x in np.linspace(-1.6, 0.0, 9):
+                    for y in (-0.6, -0.3, 0.0, 0.2):
+                        for yaw in (0.0, 0.4, math.pi / 2.0, 2.0):
+                            for margin in (0.0, NARROW_MARGIN, 0.2):
+                                hit = PlanningWorld._hit(world, ROBOT, (x, y, yaw), margin)
+                                assert world._hit(ROBOT, (x, y, yaw), margin) == hit, (kept, x, y, yaw, margin)
+                                hits.add(hit)
+        # * The checks met each case: clear, the bar alone in the post, and the chassis in the wall.
+        assert {None, ("test/bar", "test/post"), (ROBOT, "test/wall")} <= hits
+        area = ((-3.0, -3.0), 0.05, (80, 80), 0.05)
+        heights = world.floor_heights(ROBOT, *area)
+        assert np.array_equal(heights, PlanningWorld.floor_heights(world, ROBOT, *area)) and np.isfinite(heights).any()
+        assert world.floor_heights(ROBOT, *area) is heights
+        # * Another set of standing bodies has its own map.
+        drive.scene.bodies["test/wall"].enabled = False
+        world.sync(drive.scene)
+        assert not np.array_equal(world.floor_heights(ROBOT, *area), heights)
+    finally:
+        drive.close()
+
+
 # -----------------------------------------------------------------------------
 # * What the copy must not do
 # -----------------------------------------------------------------------------

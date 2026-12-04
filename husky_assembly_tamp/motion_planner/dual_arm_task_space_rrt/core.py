@@ -3626,8 +3626,9 @@ STUCK_WALKS = 30
 #: Rows of one local walk, and how far a tree must get from its root to be out of a pocket (the travel of the bar's
 #: corners, root mean square, metres).
 LOCAL_STEPS, LOCAL_REACH_M = 12, 0.35
-#: Rows a search's local growth may try, per second of the search's time limit: a count, so that the growth ends
-#: the same on any machine. About half of what the lab PC checks in that time (~250 rows a second).
+#: Rows a search's local growth may try, per whole second of the search's time limit: a count, so that the growth
+#: ends the same on any machine. About half of what the lab PC checks in that time (~250 rows a second). Whole
+#: seconds, as a search given the rest of its class's time has a limit that differs by the clock, a little.
 LOCAL_ROWS_PER_S = 120.0
 
 
@@ -3778,7 +3779,7 @@ def plan_pose_birrt(
     second step (``debug_tree_out["stuck_flips"]`` counts them), whichever tree is stuck and however far it got.
     A search in which neither tree is ever stuck draws as one without this rule. A stuck goal tree whose nodes
     are all within ``LOCAL_REACH_M`` of its root is first grown out of its pocket by local walks
-    (:func:`grow_locally`), once, for ``LOCAL_ROWS_PER_S`` rows per second of ``max_time``; the report is
+    (:func:`grow_locally`), once, for ``LOCAL_ROWS_PER_S`` rows per whole second of ``max_time``; the report is
     ``debug_tree_out["local_growth"]`` (None without one) and the goal tree as that growth left it
     ``debug_tree_out["local_tree"]`` (None when the time limit cut the growth): the same on any machine.
     ``goal_tree`` is an earlier search's ``local_tree`` from the same goal pose to grow on from
@@ -3999,7 +4000,7 @@ def plan_pose_birrt(
                         n_ik_solves += (len(nodes_b) - before) + (0 if reached else 1)
 
                     grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, turn_res,
-                                         int(LOCAL_ROWS_PER_S * max_time), deadline=start_time + max_time)
+                                         int(LOCAL_ROWS_PER_S * int(max_time)), deadline=start_time + max_time)
                     if grown["walks"]:  # with none the tree was out of any pocket already
                         local_growth, way_out = grown, way_out + grown["nodes"]
                         local_nodes = len(nodes_b) if grown["complete"] else 0

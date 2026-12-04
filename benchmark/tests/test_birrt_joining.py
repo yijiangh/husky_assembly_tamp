@@ -252,9 +252,12 @@ def test_a_tree_already_far_from_its_root_is_not_grown_locally():
 def test_local_growth_ends_by_its_rows_and_the_kept_tree_is_the_tree_as_it_left_it(monkeypatch):
     monkeypatch.setattr(core, "LOCAL_ROWS_PER_S", 2.0)  # 60 rows in the search's 30 s
     trees = []
-    for steps in (200, 300):  # the search goes on for longer after the growth: the kept tree is the same
+    # The search goes on for longer after the growth, with a time limit a part of a second longer: the kept tree
+    # is the same.
+    for steps, limit in ((200, 30.0), (300, 30.9)):
         _poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
-                                       max_iterations=steps, goal_sample_prob=0.2, sample_fn=sampler([]))
+                                       max_iterations=steps, max_time=limit, goal_sample_prob=0.2,
+                                       sample_fn=sampler([]))
         grown = profile["local_growth"]
         assert grown["complete"] and 60 <= grown["walks"] + grown["nodes"] < 60 + core.LOCAL_STEPS
         trees.append(profile["local_tree"])

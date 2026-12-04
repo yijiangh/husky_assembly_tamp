@@ -808,7 +808,8 @@ def sample_chunk(tools: WorkerTools, config: SamplerConfig, seed: int, chunk_ind
 
 def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
                     turn_references: Sequence[Tuple[str, Sequence[float]]],
-                    counters: Dict[str, float], allow_rescue: bool = True) -> List[Dict[str, Any]]:
+                    counters: Dict[str, float], allow_rescue: bool = True,
+                    wanted: Optional[Callable[[np.ndarray], bool]] = None) -> List[Dict[str, Any]]:
     """All collision-free ways of holding the bar at one pose.
 
     Both arms are solved for every analytical branch at their grasp, and every
@@ -832,6 +833,8 @@ def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
         counters (Dict[str, float]): tally.
         allow_rescue (bool): let ssik try its slow numeric rescue for an arm the exact solver finds nothing for;
             off for a pose that is one of many tried, where out of reach is a fine answer.
+        wanted (Optional[Callable[[np.ndarray], bool]]): asked about a branch pair's twelve joints before its
+            collision check; False leaves the pair out unchecked.
 
     Returns:
         List[Dict[str, Any]]: one entry per distinct configuration, with
@@ -850,6 +853,8 @@ def expand_bar_pose(tools: WorkerTools, world_from_bar: np.ndarray,
     for pair_index, (q_left, q_right) in enumerate(product(branches["left"], branches["right"])):
         raw = np.concatenate([q_left, q_right])
         count(counters, "endpoint_pairs")
+        if wanted is not None and not wanted(raw):
+            continue
         check_holding(model, raw, "the endpoint solver")
         if tools.timed_collides(raw, counters):
             continue

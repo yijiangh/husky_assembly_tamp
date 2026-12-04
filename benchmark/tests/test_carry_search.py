@@ -66,6 +66,23 @@ def test_pairs_are_the_ends_on_the_same_ik_solutions_nearest_first():
     assert pairs[0]["joint_distance"] < pairs[1]["joint_distance"]
 
 
+def test_the_listing_checks_only_the_postures_the_pairing_would_pair_with_a_goal():
+    rng = np.random.default_rng(1)
+    limits, home = arm_limits(), np.zeros(12)
+    goals = [POSTURE + rng.uniform(-1.5, 1.5, 12) for _ in range(4)]
+    wanted = carry_search.on_a_goals_solutions(goals, home, limits)
+    taken = 0
+    for index in range(200):
+        # Half of them near a goal posture, some joints whole turns away; the others anywhere.
+        raw = (goals[index % 4] + rng.uniform(-0.3, 0.3, 12) + TURN * rng.integers(-1, 2, 12) if index % 2
+               else POSTURE + rng.uniform(-3.0, 3.0, 12))
+        listed = api._on_roomiest_turns(carry_search.rebranch12(raw, home, limits))  # as start_postures lists it
+        paired = bool(carry_search.pair_up([start("a", conf=listed)], goals, limits))
+        assert wanted(raw) == paired
+        taken += paired
+    assert 30 < taken < 190
+
+
 def test_a_pairs_goal_sits_on_the_whole_turns_nearest_its_start():
     goal = POSTURE + 0.1
     goal[LEFT_WRIST_3] -= TURN  # the same posture, the wrist a whole turn back (inside its limits)
@@ -76,16 +93,16 @@ def test_a_pairs_goal_sits_on_the_whole_turns_nearest_its_start():
 def test_start_postures_are_every_posture_of_every_loading_pose_with_its_pose_noted(monkeypatch):
     asked = []
     monkeypatch.setattr(carry_search, "carry_bar_pose", lambda model, carry, midpoint, roll: np.eye(4) * roll)
-    monkeypatch.setattr(carry_search, "expand_bar_pose", lambda tools, pose, turns, counters, allow_rescue: (
-        asked.append((pose, turns)) or [{"conf": [float(len(asked))] * 12}] * len(asked)))
+    monkeypatch.setattr(carry_search, "expand_bar_pose", lambda tools, pose, turns, counters, allow_rescue, wanted: (
+        asked.append((pose, turns, wanted)) or [{"conf": [float(len(asked))] * 12}] * len(asked)))
     tools = SimpleNamespace(model=SimpleNamespace(home_conf12=np.full(12, 0.25)))
     poses = [{"carry": "horizontal", "midpoint": [0.4, 0.0, 1.2], "roll_deg": 90.0, "label": "h", "source": "file"},
              {"carry": "back", "midpoint": [0.0, 0.0, 1.1], "roll_deg": -90.0, "label": "b", "source": "file"}]
-    found = carry_search.start_postures(tools, 2.0 * np.eye(4), poses, {})
+    found = carry_search.start_postures(tools, 2.0 * np.eye(4), poses, {}, wanted="the filter")
     # One posture at the first pose, two at the second.
     assert [(posture["pose"], posture["label"], posture["carry"]) for posture in found] == [
         (0, "h", "horizontal"), (1, "b", "back"), (1, "b", "back")]
-    assert all(turns == [("home", [0.25] * 12)] for _pose, turns in asked)
+    assert all(turns == [("home", [0.25] * 12)] and wanted == "the filter" for _pose, turns, wanted in asked)
     # The loading pose is given in the robot's frame: the bar pose asked for is the robot's pose times it.
     assert np.allclose(asked[0][0], 2.0 * np.eye(4) * np.radians(90.0))
     assert found[1]["midpoint"] == [0.0, 0.0, 1.1] and found[1]["roll_deg"] == -90.0
@@ -193,10 +210,13 @@ class Carry:
         counters["endpoint_pairs"] = self.branch_pairs
         return [{"conf": list(goal)} for goal in self.goals]
 
-    def start_postures(self, tools, world_from_robot, poses, counters):
+    def start_postures(self, tools, world_from_robot, poses, counters, wanted=None):
         tier, classes = poses[0]["tier"], {pose["carry"] for pose in poses}
+        postures = [posture for posture in self.tiers[tier] if posture["carry"] in classes]
+        if wanted is None:  # a tier with no posture on a goal posture's IK solutions, listed in full for the reason
+            return postures
         self.solved.append(tier if len(classes) == 3 else (tier, *sorted(classes)))
-        return [posture for posture in self.tiers[tier] if posture["carry"] in classes]
+        return [posture for posture in postures if carry_search.pair_up([posture], self.goals, arm_limits())]
 
     def label_of(self, conf) -> str:
         return next(s["label"] for tier in self.tiers.values() for s in tier if s["conf"] is conf)

@@ -31,6 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pybullet_planning as pp
 
+from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 from husky_assembly_tamp.motion_planner import api, ik_labels
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.floor import floor_added
@@ -53,7 +54,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     fast_collision_fn,
     new_counters,
 )
-from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE
+from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, rebranch_toward_seed, roomiest_turns
 
 #: The classes of loading poses, most wanted first. The base is the tight part of a carry: a bar upright in front is
 #: narrowest to drive with, a bar along the robot over its back next, a bar across the front makes the robot as
@@ -135,7 +136,8 @@ def holding_model(planner, state, active_bar_id: str, goal_ee_frames: Dict[str, 
 
 
 def start_postures(tools: WorkerTools, world_from_robot: np.ndarray, poses: Sequence[Dict[str, Any]],
-                   counters: Dict[str, float]) -> List[Dict[str, Any]]:
+                   counters: Dict[str, float],
+                   wanted: Optional[Callable[[np.ndarray], bool]] = None) -> List[Dict[str, Any]]:
     """Every collision-free posture at each loading pose, each joint on the whole turn with the most room to its
     limits.
 
@@ -145,6 +147,8 @@ def start_postures(tools: WorkerTools, world_from_robot: np.ndarray, poses: Sequ
         poses (Sequence[Dict[str, Any]]): loading poses: ``carry`` (the class), ``midpoint`` and ``roll_deg``
             (``carry.carry_bar_pose``), and ``label`` and ``source`` for the record.
         counters (Dict[str, float]): tally of the IK and collision calls.
+        wanted (Optional[Callable[[np.ndarray], bool]]): only the postures it takes are checked for collision and
+            listed (:func:`on_a_goals_solutions`).
 
     Returns:
         List[Dict[str, Any]]: per posture ``conf`` (twelve joints), ``pose`` (the index of its loading pose in
@@ -159,8 +163,56 @@ def start_postures(tools: WorkerTools, world_from_robot: np.ndarray, poses: Sequ
                 "source": pose.get("source", ""), "midpoint": list(pose["midpoint"]),
                 "roll_deg": float(pose["roll_deg"])}
         found.extend({"conf": api._on_roomiest_turns(posture["conf"]), **note}
-                     for posture in expand_bar_pose(tools, world_from_bar, home, counters, allow_rescue=False))
+                     for posture in expand_bar_pose(tools, world_from_bar, home, counters, allow_rescue=False,
+                                                    wanted=wanted))
     return found
+
+
+def _kept_labels() -> Callable[[str, np.ndarray], ik_labels.ArmLabel]:
+    """``ik_labels.arm_label`` that works an arm's label out once per six joints: many postures share an arm's."""
+    labels: Dict[Tuple[str, bytes], ik_labels.ArmLabel] = {}
+
+    def label(arm: str, q6: np.ndarray) -> ik_labels.ArmLabel:
+        key = (arm, q6.tobytes())
+        if key not in labels:
+            labels[key] = ik_labels.arm_label(arm, q6)
+        return labels[key]
+
+    return label
+
+
+def on_a_goals_solutions(goals: Sequence[Sequence[float]], home_conf: Sequence[float],
+                         limits: Dict[str, np.ndarray]) -> Callable[[np.ndarray], bool]:
+    """Whether :func:`pair_up` would pair a loading posture with a goal posture, asked of the IK solver's twelve
+    joints before the collision check (``expand_bar_pose``'s ``wanted``).
+
+    Worked out arm by arm and kept: an arm's six joints come back in up to eight postures of a pose.
+
+    Args:
+        goals (Sequence[Sequence[float]]): the goal pose's postures, twelve joints each.
+        home_conf (Sequence[float]): the home joints :func:`start_postures` puts a posture's whole turns near.
+        limits (Dict[str, np.ndarray]): each arm's joint limits.
+
+    Returns:
+        Callable[[np.ndarray], bool]: ``raw12 -> True`` when some goal posture is on its IK solutions on both arms.
+    """
+    label, kept = _kept_labels(), {}
+    goals = [np.asarray(goal, dtype=float) for goal in goals]
+    home = np.asarray(home_conf, dtype=float)
+
+    def matches(arm: str, raw6: np.ndarray) -> frozenset:
+        """The goals on the IK solution of one arm's joints, once those are listed as a loading posture."""
+        key = (arm, raw6.tobytes())
+        if key not in kept:
+            part = ARM_SLICE[arm]
+            # The joints as ``start_postures`` lists them, and each goal as ``pair_up`` compares it.
+            listed = roomiest_turns(rebranch_toward_seed(raw6, home[part], limits[arm]), joint_limits(arm))
+            mine = label(arm, listed)
+            kept[key] = frozenset(index for index, goal in enumerate(goals) if not mine.clear_differences(
+                label(arm, rebranch_toward_seed(goal[part], listed, limits[arm]))))
+        return kept[key]
+
+    return lambda raw: bool(matches("left", raw[ARM_SLICE["left"]]) & matches("right", raw[ARM_SLICE["right"]]))
 
 
 def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
@@ -176,22 +228,14 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
         List[Dict[str, Any]]: per pair ``start`` (the loading posture), ``goal`` (the goal posture on the whole
         turns nearest the start) and ``joint_distance`` (between the two, radians).
     """
-    labels: Dict[Tuple[str, bytes], ik_labels.ArmLabel] = {}
-
-    def label(arm: str, conf12: Sequence[float]) -> ik_labels.ArmLabel:
-        """An arm's IK solution at a posture, worked out once per posture of that arm: many pairs share one."""
-        q6 = np.asarray(conf12, dtype=float)[ARM_SLICE[arm]]
-        key = (arm, q6.tobytes())
-        if key not in labels:
-            labels[key] = ik_labels.arm_label(arm, q6)
-        return labels[key]
-
+    label = _kept_labels()
     pairs = []
     for start in starts:
         for goal in goals:
             near = rebranch12(goal, start["conf"], limits)
             # As ``ik_labels.clear_differences`` of the two postures, on the kept labels.
-            if not any(label(arm, start["conf"]).clear_differences(label(arm, near)) for arm in ARM_SLICE):
+            if not any(label(arm, np.asarray(start["conf"], dtype=float)[part]).clear_differences(
+                    label(arm, near[part])) for arm, part in ARM_SLICE.items()):
                 pairs.append({"start": start, "goal": near, "joint_distance": l2(start["conf"], near)})
     return sorted(pairs, key=lambda pair: pair["joint_distance"])
 
@@ -304,7 +348,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
     Returns:
         Tuple[Optional[List[np.ndarray]], Dict[str, Any]]: the path (None when no carry was found) and the info
         of the search that made it, with ``carry_search``: ``goal`` (branch pairs and free postures), ``classes``
-        (per class, in the order tried: poses, postures, pairs, ``drive_in`` per pose asked about (``timed_out``
+        (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
+        all free ones of a tier that has none), pairs, ``drive_in`` per pose asked about (``timed_out``
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, seconds
         and ``outcome``: ``carry`` or a key of ``OUTCOMES``), ``picked_because``,
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
@@ -360,6 +405,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     base_frame = getattr(state, "robot_base_frame", None)
     world_from_robot = np.eye(4) if base_frame is None else matrix_from_pose(api._pp_pose_from_frame(base_frame))
     how_easily = getattr(start_verdict.accept, "summary", None)
+    # Only loading postures some goal posture pairs with are checked for collision: most are on other IK solutions.
+    pairable = on_a_goals_solutions(goals, model.home_conf12, model.limits)
 
     # * Rule 1: the classes in the wanted order; without one, all of them as one class.
     wanted = [(carry,) for carry in class_order] if class_order is not None else [tuple(CARRY_CLASSES)]
@@ -382,7 +429,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         pose, waiting for the drive in: poses with room to the joint limits first, then the nearest the goal."""
         cls, phase = classes[name], perf_counter()
         tier, poses = cls["tiers"].pop(0)
-        starts = start_postures(tools, world_from_robot, poses, counters)
+        starts = start_postures(tools, world_from_robot, poses, counters, pairable)
+        # With none, the tier is listed in full, to tell a class nothing holds free from one with no goal match.
+        free = len(starts) or len(start_postures(tools, world_from_robot, poses, counters))
         for start in starts:
             start["tier"] = tier
         pairs = pair_up(starts, goals, model.limits)
@@ -393,11 +442,12 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             by_pose.setdefault(pair["start"]["pose"], []).append(pair)
         cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()),
                                 key=lambda group: min((pair["cramped"], pair["joint_distance"]) for pair in group))
-        for key, more in (("poses", len(poses)), ("start_postures", len(starts)), ("pairs", len(pairs))):
+        for key, more in (("poses", len(poses)), ("start_postures", free), ("pairs", len(pairs))):
             cls["tried"][key] += more
         timings["enumerate_s"] += perf_counter() - phase
-        log(f"[carry] {name}, {tier}: {len(poses)} loading pose(s), {len(starts)} free posture(s), {len(pairs)} "
-            f"pair(s) on a goal posture's IK solutions, from {len(by_pose)} pose(s)")
+        log(f"[carry] {name}, {tier}: {len(poses)} loading pose(s), {len(starts)} free posture(s) on a goal posture's "
+            f"IK solutions{'' if starts else f' ({free} free on others)'}, {len(pairs)} pair(s), from "
+            f"{len(by_pose)} pose(s)")
 
     def ask(name: str, count: int, again: bool = False) -> None:
         """Rule 2: ask the drive in about a class's next best waiting poses (``again``: about those refused for

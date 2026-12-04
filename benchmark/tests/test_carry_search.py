@@ -195,9 +195,11 @@ class Carry:
         tiers: "listed" and "grid" -> that tier's loading postures (``start``), of any class.
         goals: the goal pose's free postures; ``branch_pairs`` how many there were before the collision check.
         connects: label of a loading posture -> the time limit from which its search finds a path.
-        refuse_start, refuse_goal: labels whose loading posture, or whose path's end, is refused.
+        refuse_start: labels whose loading posture is refused; refuse_goal: indices of the goal postures refused,
+            as a path's end and when asked about before a search.
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
-        searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label).
+        searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
+            ("goal posture", index) for one asked about before a search.
         seeds_file: when set, each search adds a line "label seed" to this file.
     """
 
@@ -264,7 +266,7 @@ class Carry:
             return None, {"failure_reason": "max_time"}
         self.now += 1.0
         # Each loading posture's path ends on joints of its own (other whole turns, say).
-        goal_conf = np.asarray(goal_conf) + 0.001 * sum(map(ord, label))
+        goal_conf = np.asarray(goal_conf) + 1e-5 * sum(map(ord, label))
         why_not = accept_found([start_conf, goal_conf])
         if why_not:
             return None, {"failure_reason": "path_refused", "refused": why_not}
@@ -274,11 +276,16 @@ class Carry:
         return [start_conf, goal_conf], {"profile": {"outcome": "connected"}}
 
     def goal_accept(self, conf) -> str:
-        label = self.searched[-1][0]
-        self.asked.append(("goal", label))
-        self.ends_asked.append(conf)
+        # A goal posture itself, on any whole turns, is asked about before a search; a path ends a little off it.
+        off = [np.abs((np.asarray(conf) - goal + np.pi) % TURN - np.pi).max() for goal in self.goals]
+        posture = int(np.argmin(off))
+        if off[posture] < 1e-9:
+            self.asked.append(("goal posture", posture))
+        else:
+            self.asked.append(("goal", self.searched[-1][0]))
+            self.ends_asked.append(conf)
         self.now += 2.0
-        return "insert: no path" if label in self.refuse_goal else ""
+        return "insert: no path" if posture in self.refuse_goal else ""
 
     def __call__(self, conf) -> str:
         """The drive in (``start_accept``)."""
@@ -364,7 +371,7 @@ def test_the_grid_is_listed_and_asked_about_before_a_classs_second_round(monkeyp
 
 @pytest.mark.parametrize("connects, refuse_goal, refuse_start", [
     ({"d": 3.0}, set(), set()),  # the fourth pair's path: found in the second batch of three
-    ({"b": 3.0, "c": 3.0}, {"b"}, set()),  # the second pair's end refused, the third's taken
+    ({"b": 3.0, "c": 3.0}, {0}, set()),  # the second pair's end refused: its goal posture goes, the other is taken
     ({"a": 10.0, "e": 10.0}, set(), set()),  # nothing in the first round: the longer searches of the second
     ({"b": 3.0, "c": 3.0, "d": 3.0}, set(), {"b"}),  # a loading posture refused takes its pose's other pairs out
     ({}, set(), set()),  # no carry at all
@@ -377,8 +384,9 @@ def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(
 
     def plan(processes: int):
         carry = Carry(monkeypatch, {"listed": listed})
-        carry.connects, carry.refuse_goal = dict(connects), set(refuse_goal)
-        carry.post_fails = {label[5:] for label in refuse_goal if label.startswith("post ")}
+        carry.goals = [POSTURE + 0.1, POSTURE + 0.12]
+        carry.connects, carry.refuse_goal = dict(connects), {item for item in refuse_goal if isinstance(item, int)}
+        carry.post_fails = {label[5:] for label in refuse_goal if str(label).startswith("post ")}
         asked = carry.__call__
         # The drive in takes every pose when asked first, and refuses a posture only once its path is found.
         monkeypatch.setattr(Carry, "__call__", lambda self, conf: (
@@ -391,10 +399,12 @@ def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(
                 tried["timed_out"],
                 info.get("failure_reason"), record["timings"]["search_s"])
 
-    # Only the follow-on's time differs: a carry found in a child has its ends asked about here once more.
+    # Only the follow-on's time differs: a carry found in a child has its ends asked about here once more. And the
+    # search time, by a search made side by side to a goal posture that a result before it refused: it is not counted.
     in_turn, side_by_side = plan(1), plan(3)
-    for one, other in zip(in_turn[1:], side_by_side[1:]):
+    for one, other in zip(in_turn[1:-1], side_by_side[1:-1]):
         assert one == other
+    assert side_by_side[-1] == in_turn[-1] + (1.0 if refuse_goal == {0} else 0.0)
     assert (in_turn[0] is None) == (side_by_side[0] is None)
     assert in_turn[0] is None or np.allclose(in_turn[0], side_by_side[0])
 
@@ -651,13 +661,39 @@ def test_another_arm_posture_of_a_taken_pose_that_cannot_drive_in_takes_the_pose
     assert [entry["label"] for entry in rejected] == ["a2"] and "no drive path" in rejected[0]["reason"]
 
 
-def test_a_refused_end_posture_drops_its_pair_and_the_search_goes_on(monkeypatch):
+def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_before_a_search(monkeypatch):
     carry = Carry(monkeypatch)
-    carry.connects, carry.refuse_goal = {"a": 3.0, "b": 3.0}, {"a"}
+    carry.goals, carry.refuse_goal, carry.connects = [POSTURE + 0.1, POSTURE + 0.12], {0}, {"a": 3.0, "b": 3.0}
     confs, info = carry.plan()
-    assert confs is not None and carry.searched == [("a", 3.0), ("b", 3.0)]
-    assert carry.asked[2:] == [("goal", "a"), ("goal", "b")]
-    assert info["carry_search"]["goals_rejected"][0]["reason"] == "insert: no path"
+    # "a" to the nearer goal posture: found, its end refused. "b" is not searched to it; the other is asked about.
+    assert confs is not None and carry.searched == [("a", 3.0), ("a", 3.0)]
+    assert carry.asked[2:] == [("goal", "a"), ("goal posture", 1), ("goal", "a")]
+    record = info["carry_search"]
+    assert record["goals_rejected"][0]["reason"] == "insert: no path" and record["goal"]["refused"] == 1
+    # A goal posture refused when asked about: no search goes to it either.
+    carry = Carry(monkeypatch)
+    carry.goals, carry.refuse_goal, carry.connects = [POSTURE + 0.1, POSTURE + 0.12], {0, 1}, {"a": 3.0}
+    confs, info = carry.plan()
+    assert confs is None and carry.searched == [("a", 3.0)] and carry.asked[2:] == [("goal", "a"), ("goal posture", 1)]
+    assert info["failure_reason"] == "carry_goals_refused"
+    assert "4 pair(s) left out for a goal posture the follow-on check refuses" in info["carry_search"]["why"]
+
+
+def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_nor_searched(monkeypatch):
+    many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
+    carry = Carry(monkeypatch, {"listed": many + [start("b", pose=6, carry="back")]})
+    carry.refuse_goal, carry.connects = {0}, {"v0": 3.0}
+    confs, info = carry.plan(class_order=("vertical", "back"))
+    # The drive in is asked about the first poses of both classes, as before any search; then about none.
+    assert confs is None and carry.searched == [("v0", 3.0)]
+    assert carry.asked == [("start", f"v{n}") for n in range(carry_search.DRIVE_CHECKS)] + [("start", "b"),
+                                                                                           ("goal", "v0")]
+    back = info["carry_search"]["classes"]["back"]
+    assert back["outcome"] == "goals_refused" and back["pairs_left_out"] == back["pairs"] == 1
+    assert back["goal_postures_refused"] == [{"goal_posture": 0, "reason": "insert: no path"}]
+    assert info["failure_reason"] == "carry_goals_refused"
+    assert ("back: its 1 pair(s) all end on goal postures the follow-on check refuses (insert: no path)"
+            in info["carry_search"]["why"])
 
 
 def test_a_pair_whose_found_path_compas_fab_refuses_is_not_searched_again(monkeypatch):
@@ -706,12 +742,13 @@ def test_the_steps_after_a_path_that_fail_it_do_not_take_from_the_classs_search_
     (dict(refuse_start={"a", "b"}), "carry_starts_refused",
      "the drive in took none of the 2 loading pose(s) asked about, 0 of them refused for lack of time only"),
     (dict(), "carry_no_route", "no search connected: 4 search(es) in 26 s, every pair had all its rounds"),
-    (dict(connects={"a": 3.0, "b": 3.0}, refuse_goal={"a", "b"}), "carry_goals_refused",
-     "2 path(s) found, none kept: 2 end posture(s) refused by the follow-on check (insert: no path)"),
+    (dict(connects={"a": 3.0, "b": 3.0}, refuse_goal={0}), "carry_goals_refused",
+     "1 path(s) found, none kept: 1 end posture(s) refused by the follow-on check (insert: no path)"),
     (dict(connects={"a": 3.0, "b": 3.0}, post_fails={"a", "b"}), "carry_post_failed",
      "2 path(s) failed after the search (dense_check_collision)"),
-    (dict(connects={"a": 3.0, "b": 3.0}, post_fails={"a"}, refuse_goal={"b"}), "carry_ends_refused",
-     "1 end posture(s) refused by the follow-on check (insert: no path); 1 path(s) failed after the search"),
+    (dict(goals=[POSTURE + 0.1, POSTURE + 0.12], connects={"a": 3.0, "b": 3.0}, post_fails={"a", "b"},
+          refuse_goal={1}), "carry_ends_refused",
+     "1 end posture(s) refused by the follow-on check (insert: no path); 2 path(s) failed after the search"),
 ])
 def test_without_a_carry_the_result_says_why(monkeypatch, setup, reason, words):
     carry = Carry(monkeypatch, setup.pop("tiers", None))

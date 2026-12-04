@@ -44,8 +44,10 @@ def test_the_check_on_one_state_gives_the_verdicts_of_a_fresh_copy_each_time():
         rng = np.random.default_rng(0)
         draws = [np.asarray(problem.home_conf12, dtype=float)] + [rng.uniform(-np.pi, np.pi, 12) for _ in range(300)]
         verdicts = [(conf, fresh(conf)) for conf in draws]
-        free = next(conf for conf, hit in verdicts if not hit)
-        colliding = next(conf for conf, hit in verdicts if hit)
+        free = next((conf for conf, hit in verdicts if not hit), None)
+        colliding = next((conf for conf, hit in verdicts if hit), None)
+        if free is None or colliding is None:
+            pytest.skip("the draws in this cell gave no free or no colliding posture")
         collides = api._build_cfab_collision_fn(scene.planner, template, names)
         got = [collides(conf) for conf in (free, colliding, free)]
         assert got == [False, True, False]

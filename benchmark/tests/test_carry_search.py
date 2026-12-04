@@ -631,6 +631,13 @@ def test_a_class_asks_the_drive_in_on_until_a_pose_is_taken(monkeypatch):
     confs, info = carry.plan(class_order=("vertical",), max_time=8.0)
     assert len(info["carry_search"]["classes"]["vertical"]["drive_in"]) == 6
     assert info["failure_reason"] == "carry_starts_refused"
+    # And up to a number of poses: a class none of whose first poses drives in is given up, the next one tried.
+    more = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.005 * n, carry="vertical") for n in range(12)]
+    carry = Carry(monkeypatch, {"listed": more + [start("b", pose=12, carry="back")]})
+    carry.refuse_start, carry.connects = {f"v{n}" for n in range(11)}, {"v11": 3.0, "b": 3.0}
+    confs, info = carry.plan(class_order=("vertical", "back"))
+    assert len(info["carry_search"]["classes"]["vertical"]["drive_in"]) == carry_search.DRIVE_GIVE_UP
+    assert confs is not None and info["carry_search"]["start"]["label"] == "b"
 
 
 def test_a_pose_refused_for_lack_of_time_is_asked_again_before_its_class_is_given_up(monkeypatch):

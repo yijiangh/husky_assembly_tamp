@@ -5,7 +5,8 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
 1. The classes of loading poses are tried in a wanted order (``CLASS_ORDER``).
 2. The drive in comes first: no loading pose is searched from before ``start_accept`` took it (can the base drive
    in with the arms like this?). The best few poses of every class are asked before any search; a class asks on,
-   in rank order, while it has none that drives in and before each further round of searches (``DRIVE_CHECKS``).
+   in rank order, while it has none that drives in (up to ``DRIVE_GIVE_UP`` poses) and before each further round
+   of searches (``DRIVE_CHECKS``).
    A refusal for lack of time is kept apart from a proven one and asked again with more time before a class is
    given up for its drive in.
 3. Within a class the loading pose is picked by the goal: its posture must be on the same IK solutions
@@ -77,6 +78,10 @@ PAIRS_PER_ROUND = (10, 3, 1)
 #: Loading poses of a class the drive in is asked about at a time (the best ranked first): before any search, and
 #: again before each further round. A refusal costs base searches that run out of time.
 DRIVE_CHECKS = 4
+#: Loading poses of a class asked about with none taken, after which the class is given up for its drive in. In
+#: process 261120_ every carry starts from one of its class's first three; a class whose first eight were refused
+#: gave none.
+DRIVE_GIVE_UP = 8
 #: Loading poses refused for lack of time that are asked again, and with how many times the time limit, before a
 #: class is given up for its drive in.
 DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
@@ -748,14 +753,18 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         used, seconds."""
         cls = classes[name]
         # * Rule 2 before this class's searches: while none of its poses drives in, all of them are listed and the
-        # * drive in is asked on, in rank order, then again with more time about those refused for lack of it.
+        # * drive in is asked on, in rank order, about up to ``DRIVE_GIVE_UP`` poses, then again with more time about
+        # * those refused for lack of it.
         drive_until = perf_counter() + share
         while cls["tiers"] and not cls["pairs"]:
             add_tier(name)
-        while not cls["pairs"] and cls["waiting"] and perf_counter() < drive_until:
+        while (not cls["pairs"] and cls["waiting"] and perf_counter() < drive_until
+               and len(cls["tried"]["drive_in"]) < DRIVE_GIVE_UP * width):
             ask(name, 1)
         if not cls["pairs"]:
             ask(name, DRIVE_RETRIES, again=True)
+        if not cls["pairs"]:
+            return None, 0.0
         clock = {"until": perf_counter() + share}
         result = rounds(name, clock, drive_until)
         return result, max(0.0, share - (clock["until"] - perf_counter()))

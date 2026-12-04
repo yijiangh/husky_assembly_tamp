@@ -35,12 +35,26 @@ def smooth_dual_arm_pose_path(
     use_angle_normalization: bool = DEFAULT_USE_ANGLE_NORMALIZATION,
     max_smooth_iterations: int = 100,
     max_time: float = 10.0,
+    max_rows: Optional[int] = None,
     min_cost_improvement: float = 0.0,
     inflection_tolerance: float = 1e-3,
     random_seed: Optional[int] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[List[PoseLike], Optional[List[FullConf]]]:
+    """Shorten a held bar's path by straight shortcuts between its corners, the joints solved again along each.
+
+    Ends after ``max_smooth_iterations`` draws, ``max_time`` seconds, or once ``max_rows`` rows were solved again and
+    checked for collision (None: no such limit): the one limit that does not depend on how fast the machine is.
+    """
     feature_points = list(feature_points) if feature_points is not None else get_bar_feature_points()
+    checked = [0]
+    if joint_collision_fn is not None and max_rows is not None:
+        check_row = joint_collision_fn
+
+        def joint_collision_fn(conf: FullConf) -> bool:
+            checked[0] += 1
+            return check_row(conf)
+
     current_poses = list(path_poses)
     current_confs = None if path_confs is None else [np.asarray(conf, dtype=float) for conf in path_confs]
     if current_confs is not None and len(current_confs) != len(current_poses):
@@ -56,7 +70,7 @@ def smooth_dual_arm_pose_path(
     # The shortcuts tried on the path as it is now that did not hold: drawn again, they would fail the same way.
     failed = set()
     for _ in range(max_smooth_iterations):
-        if (time.perf_counter() - start_time) >= max_time:
+        if (time.perf_counter() - start_time) >= max_time or (max_rows is not None and checked[0] >= max_rows):
             break
         if len(inflection_indices) < 3:
             break

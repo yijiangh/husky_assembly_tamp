@@ -62,6 +62,26 @@ def test_the_smoothing_tries_a_shortcut_that_did_not_hold_once_while_the_path_st
     assert out == poses and len(checked) == 1
 
 
+def test_the_smoothing_ends_once_it_has_checked_its_limit_of_rows(monkeypatch):
+    # * A zigzag of five poses, and a re-solve that checks every row it is handed and then gives up.
+    poses = [((0.1 * index, 0.2 * (index % 2), 1.0), START[1]) for index in range(5)]
+    confs, attempts = [np.zeros(12)] * 5, []
+
+    def resolve(scene, pose_path, start_conf, joint_collision_fn, **_kwargs):
+        attempts.append(sum(1 for _pose in pose_path if not joint_collision_fn(start_conf)))
+        return None, "no_candidate"
+
+    monkeypatch.setattr(smooth, "reconstruct_joint_path_for_pose_path", resolve)
+    options = dict(scene={}, joint_collision_fn=lambda conf: False, position_res=0.01, rotation_res=0.025,
+                   max_smooth_iterations=50, random_seed=0)
+    smooth.smooth_dual_arm_pose_path(poses, confs, **options)
+    several = len(attempts)
+    attempts.clear()
+    smooth.smooth_dual_arm_pose_path(poses, confs, max_rows=1, **options)
+    # Without a limit every shortcut is tried; with one, the first try's rows already use it up.
+    assert several > 1 and len(attempts) == 1 and attempts[0] > 1
+
+
 def test_the_plain_pose_distance_ignores_the_sign():
     as_arrays = lambda pose: (np.asarray(pose[0]), pose[1])  # noqa: E731
     plain = core.pose_distance(as_arrays(START), as_arrays(TURNED), "plain", [])

@@ -1234,6 +1234,7 @@ def plan_constrained_dual_arm(
     enable_smoothing: bool = True,
     smooth_max_iterations: int = 100,
     smooth_max_time: float = 10.0,
+    smooth_max_rows: Optional[int] = None,
     joint_continuity_threshold_rad: Optional[float] = None,
     random_seed: Optional[int] = None,
     use_draw: bool = False,
@@ -1273,6 +1274,8 @@ def plan_constrained_dual_arm(
       waypoints, as the roadmap backend does: the latest step's path that passes is returned
       (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
+    - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
+      unlike ``smooth_max_time``, the same on any machine.
 
     compas_fab's check judges the found path (``info["final_check"]``) and the rows of the finished one
     (``info["post_check"]``; ``failure_reason`` ``post_path_collision``). The search, the smoothing, the rounding and
@@ -1880,6 +1883,7 @@ def plan_constrained_dual_arm(
                 joint_continuity_threshold_rad=post_threshold,
                 max_smooth_iterations=smooth_max_iterations,
                 max_time=smooth_max_time,
+                max_rows=smooth_max_rows,
                 random_seed=random_seed,
                 profile_out=smooth_profile,
             )

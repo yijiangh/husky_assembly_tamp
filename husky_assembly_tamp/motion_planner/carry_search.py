@@ -76,6 +76,10 @@ DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
 ROLLS_DEG = tuple(np.arange(-180.0, 180.0, ROLL_STEP_DEG))
 #: Joints closer than this, radians, are the same posture to ``goal_accept`` and ``start_accept``.
 SAME_POSTURE = 1e-4
+#: Rows the smoothing of a found path solves again and checks before it ends: about what its 10 s limit allowed
+#: while every row took compas_fab's check (~40 ms). With no limit the paths of process 261120_ get shorter, but
+#: hug what they pass: the dense check then dropped the rounded corners of 6 of 28 carries and one whole path.
+SMOOTH_ROWS = 250
 #: Steps of one search: far more than its time limit allows, so the time limit is what ends it.
 SEARCH_ITERATIONS = 1000000
 #: What became of a class, from least to most progress; the furthest any class got is the plan's failure.
@@ -360,6 +364,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
     """
     wall = perf_counter()
     search_options.setdefault("dense_check_step_deg", 0.1)
+    search_options.setdefault("smooth_max_rows", SMOOTH_ROWS)
     strict_state, removed = strict_carry_state(start_state)
     with floor_added(planner, strict_state) as state:
         confs, info = _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf,

@@ -397,6 +397,24 @@ def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_
     assert len({got[0] for got in side_by_side.values()}) == 4
 
 
+@pytest.mark.parametrize("connects", [{"b2": 3.0, "c": 3.0}, {"b2": 3.0}])
+def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refused(monkeypatch, connects):
+    # "b2", a second posture of pose 1, gets its path in a child and is taken there; asked here again, the drive in
+    # refuses it: the pose goes as when searched here, and the search goes on.
+    carry = Carry(monkeypatch, {"listed": [start("a"), start("b", pose=1), start("b2", pose=1), start("c", pose=2)]})
+    carry.connects = dict(connects)
+    here, asked = os.getpid(), carry.__call__
+    monkeypatch.setattr(Carry, "__call__", lambda self, conf: (
+        "no path found in 8 s" if os.getpid() == here and self.label_of(conf) == "b2" else asked(conf)))
+    confs, info = carry.plan(processes=3, random_seed=5)
+    record = info["carry_search"]
+    assert [entry["label"] for entry in record["starts_rejected"]] == ["b2"]
+    if "c" in connects:
+        assert confs is not None and record["start"]["label"] == "c"
+    else:
+        assert confs is None and info["failure_reason"] == "carry_starts_refused"
+
+
 def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_processes(monkeypatch):
     class Drive:
         """A drive in whose searches can run elsewhere: it takes a pose whose search came back with its label."""

@@ -363,12 +363,18 @@ class Verdicts:
                 (self._timed_out.add if key in after[2] else self._timed_out.discard)(key)
         self.refused.extend(after[3][len(before[3]):])
 
-    def tell(self, conf12: Sequence[float]) -> None:
-        """Ask the caller's say about a posture a child got taken, so the caller holds what it worked out for it."""
-        if self.accept is not None:
-            started = perf_counter()
-            self.accept(np.asarray(conf12, dtype=float))
-            self.seconds += perf_counter() - started
+    def tell(self, conf12: Sequence[float], before: Tuple[float, Dict, set, List]) -> str:
+        """Ask the caller's say again about a posture a child got taken, so the caller holds what it worked out for
+        it, unless it was asked here before the child started (``before``, its :meth:`learned`); the answer here is
+        kept and returned: "" when taken, else why not."""
+        key = self._key(conf12)
+        if self.accept is None or key in before[1]:
+            return self._known.get(key, "")
+        started = perf_counter()
+        reason = str(self.accept(np.asarray(conf12, dtype=float)) or "")
+        self.seconds += perf_counter() - started
+        self._note(key, conf12, reason)
+        return reason
 
     def __call__(self, conf12: Sequence[float]) -> str:
         """"" when the posture is taken (or there is nobody to ask), else why not."""
@@ -655,9 +661,16 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 goal_verdict.take_over(before[0], after[0])
                 start_verdict.take_over(before[1], after[1])
                 if result[0] is not None:
-                    # The carry's two ends, asked here too: the caller's checks keep what they found for them.
-                    goal_verdict.tell(result[0][-1])
-                    start_verdict.tell(result[0][0])
+                    # The carry's two ends, asked here too: the caller's checks keep what they found for them, and a
+                    # refusal here refuses the path as it would have in the child.
+                    confs, found, marks = result
+                    for verdict, end, which, known in ((goal_verdict, confs[-1], "goal", before[0]),
+                                                       (start_verdict, confs[0], "start", before[1])):
+                        why_not = verdict.tell(end, known)
+                        if why_not:
+                            result = (None, {**found, "failure_reason": "path_refused", "refused": why_not},
+                                      {**marks, "refused": which})
+                            break
                 yield result, took
         finally:
             for child in children:

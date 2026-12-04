@@ -24,6 +24,10 @@ run on the first path whose two ends are taken (``api.plan_constrained_dual_arm`
 """
 from __future__ import annotations
 
+import os
+import pickle
+import signal
+import sys
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -244,6 +248,52 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
     return sorted(pairs, key=lambda pair: pair["joint_distance"])
 
 
+class _Child:
+    """A call running in a forked copy of this process: its planner, worlds and caches as they are at the fork.
+
+    ! The call's result must pickle; what the call changes stays in the child.
+    """
+
+    def __init__(self, call: Callable[[], Any]) -> None:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        read, write = os.pipe()
+        self.pid = os.fork()
+        if self.pid == 0:
+            code = 1
+            try:
+                os.close(read)
+                with os.fdopen(write, "wb") as out:
+                    pickle.dump(call(), out)
+                code = 0
+            finally:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(code)
+        os.close(write)
+        self._read = os.fdopen(read, "rb")
+
+    def result(self) -> Any:
+        """Wait for the call's result; None when the child died or its result did not pickle."""
+        try:
+            return pickle.load(self._read)
+        except Exception:  # an empty or cut-off pipe: the caller runs the call itself
+            return None
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        """End the child, finished or not."""
+        if self.pid:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(self.pid, 0)
+            self._read.close()
+            self.pid = 0
+
+
 class Verdicts:
     """A caller's say on postures (``goal_accept``, ``start_accept``), each posture asked once and timed.
 
@@ -292,6 +342,26 @@ class Verdicts:
             self._note(key, conf12, reason)
         return self._known.get(key, "")
 
+    def learned(self) -> Tuple[float, Dict, set, List]:
+        """The answers so far, to hand to :meth:`take_over` in another process."""
+        return self.seconds, dict(self._known), set(self._timed_out), list(self.refused)
+
+    def take_over(self, before: Tuple[float, Dict, set, List], after: Tuple[float, Dict, set, List]) -> None:
+        """Add what a forked child learned between two of its :meth:`learned`: its answers and the time they took."""
+        self.seconds += after[0] - before[0]
+        for key, reason in after[1].items():
+            if key not in before[1]:
+                self._known[key] = reason
+                (self._timed_out.add if key in after[2] else self._timed_out.discard)(key)
+        self.refused.extend(after[3][len(before[3]):])
+
+    def tell(self, conf12: Sequence[float]) -> None:
+        """Ask the caller's say about a posture a child got taken, so the caller holds what it worked out for it."""
+        if self.accept is not None:
+            started = perf_counter()
+            self.accept(np.asarray(conf12, dtype=float))
+            self.seconds += perf_counter() - started
+
     def __call__(self, conf12: Sequence[float]) -> str:
         """"" when the posture is taken (or there is nobody to ask), else why not."""
         if self.accept is None:
@@ -316,7 +386,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
                start_accept: Optional[Callable[[np.ndarray], str]] = None,
                max_time: float = 180.0, pair_times: Sequence[float] = PAIR_TIMES,
                class_order: Optional[Sequence[str]] = CLASS_ORDER, grid_step_m: float = 0.3,
-               random_seed: Optional[int] = None, log: Callable[[str], None] = print,
+               random_seed: Optional[int] = None, log: Callable[[str], None] = print, processes: int = 1,
                **search_options: Any) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
     """Plan a bar's carry with the BiRRT from a loading posture to the goal pose, both ends picked here.
 
@@ -346,6 +416,10 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         grid_step_m (float): spacing of the class grid's midpoints, metres; 0 for no grid.
         random_seed (Optional[int]): makes the searches' seeds; None draws new ones every run.
         log (Callable[[str], None]): gets a line per step.
+        processes (int): a round's next pairs searched at a time, the best here and each other in a forked copy
+            of this process; their results count in rank order, as if searched one after the other, and a class's
+            time is charged with every search's own. The drive in's searches for the next poses run ahead the same
+            way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
@@ -366,10 +440,16 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
     search_options.setdefault("dense_check_step_deg", 0.1)
     search_options.setdefault("smooth_max_rows", SMOOTH_ROWS)
     strict_state, removed = strict_carry_state(start_state)
-    with floor_added(planner, strict_state) as state:
-        confs, info = _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf,
-                                  Verdicts(goal_accept), Verdicts(start_accept), float(max_time), pair_times,
-                                  class_order, grid_step_m, np.random.default_rng(random_seed), log, search_options)
+    ahead: Dict[Any, _Child] = {}
+    try:
+        with floor_added(planner, strict_state) as state:
+            confs, info = _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf,
+                                      Verdicts(goal_accept), Verdicts(start_accept), float(max_time), pair_times,
+                                      class_order, grid_step_m, np.random.default_rng(random_seed), log,
+                                      search_options, max(1, int(processes)), ahead)
+    finally:
+        for child in ahead.values():
+            child.stop()
     planner.set_robot_cell_state(start_state)
     info["strict_contacts"] = {"allowances_removed": len(removed)}
     record = info["carry_search"]
@@ -384,8 +464,10 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
 
 def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf, goal_verdict: Verdicts,
                 start_verdict: Verdicts, max_time: float, pair_times, class_order, grid_step_m: float, rng, log,
-                search_options: Dict[str, Any]) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
-    """:func:`plan_carry` in the strict state with the floor; the record's reasons and total time are added there."""
+                search_options: Dict[str, Any], processes: int,
+                ahead: Dict[Any, _Child]) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
+    """:func:`plan_carry` in the strict state with the floor; the record's reasons and total time are added there.
+    ``ahead`` holds the drive searches running in forked children, for the caller to end."""
     timings = {"enumerate_s": 0.0, "drive_in_s": 0.0, "drive_first_s": 0.0, "search_s": 0.0, "follow_on_s": 0.0,
                "post_process_s": 0.0}
     record: Dict[str, Any] = {"timings": timings, "classes": {}, "searches": 0, "routes_found": 0,
@@ -454,6 +536,22 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             f"IK solutions{'' if starts else f' ({free} free on others)'}, {len(pairs)} pair(s), from "
             f"{len(by_pose)} pose(s)")
 
+    def drive_ahead(confs: Sequence[Sequence[float]], again: bool = False) -> None:
+        """Start the drive searches of the postures asked about after the first of ``confs``, the one asked now,
+        each in a forked child (``processes`` at a time with it), and end those of others: an answer takes its
+        posture's search from there when it comes to need one."""
+        checker = start_verdict.accept
+        if processes < 2 or not hasattr(checker, "expect"):
+            return
+        limit = DRIVE_RETRY_FACTOR * float(checker.time_limit) if again else None
+        wanted = {(Verdicts._key(conf), again): conf for conf in confs[:processes]}
+        for key in [key for key in ahead if key not in wanted]:
+            ahead.pop(key).stop()
+        for key, conf in list(wanted.items())[1:]:
+            if key not in ahead:
+                ahead[key] = _Child(lambda conf=conf: checker.search(conf, limit))
+                checker.expect(conf, ahead[key].result)
+
     def ask(name: str, count: int, again: bool = False) -> None:
         """Rule 2: ask the drive in about a class's next best waiting poses (``again``: about those refused for
         lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked: a straight
@@ -461,8 +559,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         cls, tried = classes[name], classes[name]["tried"]
         source, passed = cls["late"] if again else cls["waiting"], 0
         asked = min(count, len(source))
-        for group in [source.pop(0) for _ in range(asked)]:
+        groups = [source.pop(0) for _ in range(asked)]
+        for index, group in enumerate(groups):
             start = group[0]["start"]
+            drive_ahead([other[0]["start"]["conf"] for other in groups[index:] + source], again)
             why_not = (start_verdict.again(start["conf"], DRIVE_RETRY_FACTOR) if again
                        else start_verdict(start["conf"]))
             late = bool(why_not) and start_verdict.timed_out(start["conf"])
@@ -485,7 +585,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             log(f"[carry] {name}: the drive in takes {passed} of {asked} loading pose(s) asked"
                 + (" again with more time" if again else ""))
 
-    def search(pair: Dict[str, Any], limit: float):
+    def search(pair: Dict[str, Any], limit: float, seed: int):
         """One search for a pair, its ends asked about, and the steps after it when they are taken."""
         marks: Dict[str, Any] = {}
 
@@ -504,7 +604,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             planner, api._state_with_conf12(state, pair["start"]["conf"], names), active_bar_id=active_bar_id,
             goal_conf=pair["goal"], goal_turns_free=True, accept_found=accept, floor=False, strict_contacts=False,
             **{"max_time": limit, "max_attempts": 1, "max_iterations": SEARCH_ITERATIONS,
-               "random_seed": int(rng.integers(2 ** 31)), **search_options})
+               "random_seed": seed, **search_options})
         done = perf_counter()
         # The two checks keep their own time; the steps after the search start once the ends were asked about.
         marks["post_s"] = done - marks.get("asked", done)
@@ -512,6 +612,45 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         timings["search_s"] += (marks.get("asked", done) - called
                                 - (goal_verdict.seconds + start_verdict.seconds - asked_before))
         return confs, found, marks
+
+    def search_together(batch: List[Dict[str, Any]], limits: List[float]):
+        """The searches of some pairs at the same time, the first here and each other in a forked child; yields per
+        pair, in order, its :func:`search` result and how long it took, a child's timings and answers taken over.
+        Stopping early ends the children still running."""
+        seeds = [int(rng.integers(2 ** 31)) for _ in batch]
+        drive_ahead([])  # the processes are the searches' now
+
+        def in_child(pair, limit, seed):
+            began, times = perf_counter(), dict(timings)
+            asked = goal_verdict.learned(), start_verdict.learned()
+            result = search(pair, limit, seed)
+            return (result, perf_counter() - began, {key: timings[key] - times[key] for key in times},
+                    asked, (goal_verdict.learned(), start_verdict.learned()))
+
+        children = [_Child(lambda pair=pair, limit=limit, seed=seed: in_child(pair, limit, seed))
+                    for pair, limit, seed in list(zip(batch, limits, seeds))[1:]]
+        try:
+            began = perf_counter()
+            yield search(batch[0], limits[0], seeds[0]), perf_counter() - began
+            for child, pair, limit, seed in zip(children, batch[1:], limits[1:], seeds[1:]):
+                answer = child.result()
+                if answer is None:  # the child died: searched here instead
+                    began = perf_counter()
+                    yield search(pair, limit, seed), perf_counter() - began
+                    continue
+                result, took, spent, before, after = answer
+                for key, more in spent.items():
+                    timings[key] += more
+                goal_verdict.take_over(before[0], after[0])
+                start_verdict.take_over(before[1], after[1])
+                if result[0] is not None:
+                    # The carry's two ends, asked here too: the caller's checks keep what they found for them.
+                    goal_verdict.tell(result[0][-1])
+                    start_verdict.tell(result[0][0])
+                yield result, took
+        finally:
+            for child in children:
+                child.stop()
 
     def search_class(name: str, share: float):
         """A class's turn: the rest of its drive-in questions, then rounds of searches over its pairs until a path's
@@ -537,6 +676,43 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         those asked about so far) and the drive in is asked about more poses (neither on the search time), and
         once the rounds are through, pairs of newly taken poses are searched while there are any."""
         cls, tried = classes[name], classes[name]["tried"]
+
+        def book(pair: Dict[str, Any], confs, found: Dict[str, Any], marks: Dict[str, Any], limit: float):
+            """Book one search's result; returns the carry and its info when it gave one, else None."""
+            start = pair["start"]
+            pair["searched"] = True
+            record["searches"] += 1
+            tried["searches"] += 1
+            what = {key: start[key] for key in ("carry", "label", "source", "tier")}
+            reason = str(found.get("failure_reason") or "")
+            if "found" in marks:
+                record["routes_found"] += 1
+                tried["routes_found"] += 1
+            if confs is not None:
+                record["start"] = {**what, "midpoint": start["midpoint"], "roll_deg": start["roll_deg"],
+                                   "joint_distance": pair["joint_distance"], "near_a_joint_limit": pair["cramped"],
+                                   "search_limit_s": float(limit), "searches_before": record["searches"] - 1}
+                return confs, found
+            if marks.get("refused") == "goal":
+                pair["dropped"] = True
+                tried["goals_rejected"].append({**what, "reason": found.get("refused")})
+                log(f"[carry] end posture of a path from {start['label']} refused: {found.get('refused')}")
+            elif marks.get("refused") == "start":
+                # This arm posture cannot drive in where the one asked about first could: the pose goes.
+                for other in cls["pairs"]:
+                    same = (other["start"]["tier"], other["start"]["pose"]) == (start["tier"], start["pose"])
+                    other["dropped"] = other.get("dropped") or same
+                tried["starts_rejected"].append({**what, "reason": found.get("refused")})
+                log(f"[carry] loading posture {start['label']} refused: {str(found.get('refused'))[:160]}")
+            elif "found" in marks:
+                # Both ends were taken, and a step after the search failed the path.
+                pair["dropped"] = True
+                tried["post_failed"].append({**what, "reason": reason})
+                log(f"[carry] a path from {start['label']} failed after the search: {reason}")
+            elif reason in ("start_in_collision", "goal_in_collision"):
+                pair["dropped"] = True  # compas_fab's check of the ends disagrees with the fast one
+            return None
+
         done = 0
         while True:
             if done:
@@ -554,48 +730,33 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             if new_only and not chosen and not (cls["waiting"] and perf_counter() < drive_until):
                 return None
             done += 1
-            for pair in chosen:
-                start = pair["start"]
+            waiting = list(chosen)
+            while waiting:
                 left = clock["until"] - perf_counter()
                 if left <= 0.0:
                     tried["timed_out"] = True
                     return None
-                if pair.get("dropped"):  # its loading pose was refused since the round's list was made
-                    continue
-                confs, found, marks = search(pair, min(float(limit), left))
-                # The steps after a found path come on top of the class's search time, also when they fail the path.
-                clock["until"] += marks["post_s"]
-                pair["searched"] = True
-                record["searches"] += 1
-                tried["searches"] += 1
-                what = {key: start[key] for key in ("carry", "label", "source", "tier")}
-                reason = str(found.get("failure_reason") or "")
-                if "found" in marks:
-                    record["routes_found"] += 1
-                    tried["routes_found"] += 1
-                if confs is not None:
-                    record["start"] = {**what, "midpoint": start["midpoint"], "roll_deg": start["roll_deg"],
-                                       "joint_distance": pair["joint_distance"], "near_a_joint_limit": pair["cramped"],
-                                       "search_limit_s": float(limit), "searches_before": record["searches"] - 1}
-                    return confs, found
-                if marks.get("refused") == "goal":
-                    pair["dropped"] = True
-                    tried["goals_rejected"].append({**what, "reason": found.get("refused")})
-                    log(f"[carry] end posture of a path from {start['label']} refused: {found.get('refused')}")
-                elif marks.get("refused") == "start":
-                    # This arm posture cannot drive in where the one asked about first could: the pose goes.
-                    for other in cls["pairs"]:
-                        same = (other["start"]["tier"], other["start"]["pose"]) == (start["tier"], start["pose"])
-                        other["dropped"] = other.get("dropped") or same
-                    tried["starts_rejected"].append({**what, "reason": found.get("refused")})
-                    log(f"[carry] loading posture {start['label']} refused: {str(found.get('refused'))[:160]}")
-                elif "found" in marks:
-                    # Both ends were taken, and a step after the search failed the path.
-                    pair["dropped"] = True
-                    tried["post_failed"].append({**what, "reason": reason})
-                    log(f"[carry] a path from {start['label']} failed after the search: {reason}")
-                elif reason in ("start_in_collision", "goal_in_collision"):
-                    pair["dropped"] = True  # compas_fab's check of the ends disagrees with the fast one
+                # * The next pairs, up to ``processes`` at a time: each later one gets the time that is left when
+                # * those before it use all of theirs, so the class's time is shared as when searched in turn.
+                batch, limits = [], []
+                while waiting and len(batch) < processes and left - sum(limits) > 0.0:
+                    pair = waiting.pop(0)
+                    if not pair.get("dropped"):  # its loading pose was refused since the round's list was made
+                        batch.append(pair)
+                        limits.append(min(float(limit), left - sum(limits)))
+                began, took_all = perf_counter(), 0.0
+                results = search_together(batch, limits) if batch else iter(())
+                for pair, ((confs, found, marks), took) in zip(batch, results):
+                    # The steps after a found path come on top of the class's search time, also when they fail it.
+                    took_all += took - marks["post_s"]
+                    if pair.get("dropped"):  # by a result before it in the batch: as if not searched
+                        continue
+                    carry = book(pair, confs, found, marks, limit)
+                    if carry is not None:
+                        results.close()
+                        return carry
+                # The class's time goes down by the searches' own time, not by how long they took side by side.
+                clock["until"] += (perf_counter() - began) - took_all
 
     def finish_times() -> None:
         timings["follow_on_s"], timings["drive_in_s"] = goal_verdict.seconds, start_verdict.seconds

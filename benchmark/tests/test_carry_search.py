@@ -8,6 +8,7 @@ the pairing uses the real IK labels. Run with::
 from __future__ import annotations
 
 import inspect
+import os
 from contextlib import contextmanager
 from itertools import count
 from types import SimpleNamespace
@@ -219,7 +220,7 @@ class Carry:
         return [posture for posture in postures if carry_search.pair_up([posture], self.goals, arm_limits())]
 
     def label_of(self, conf) -> str:
-        return next(s["label"] for tier in self.tiers.values() for s in tier if s["conf"] is conf)
+        return next(s["label"] for tier in self.tiers.values() for s in tier if np.array_equal(s["conf"], conf))
 
     def search(self, planner, start_conf, *, goal_conf, accept_found, max_time, **options):
         """A search of ``max_time`` seconds from a loading posture: a path, when the posture connects by then."""
@@ -329,6 +330,89 @@ def test_the_grid_is_listed_and_asked_about_before_a_classs_second_round(monkeyp
     assert carry.solved == ["listed", "grid"] and carry.searched == [("a", 3.0), ("g", 10.0)]
     assert carry.asked == [("start", "a"), ("start", "g"), ("goal", "g")]
     assert info["carry_search"]["start"]["tier"] == "grid"
+
+
+@pytest.mark.parametrize("connects, refuse_goal, refuse_start", [
+    ({"d": 3.0}, set(), set()),  # the fourth pair's path: found in the second batch of three
+    ({"b": 3.0, "c": 3.0}, {"b"}, set()),  # the second pair's end refused, the third's taken
+    ({"a": 10.0, "e": 10.0}, set(), set()),  # nothing in the first round: the longer searches of the second
+    ({"b": 3.0, "c": 3.0, "d": 3.0}, set(), {"b"}),  # a loading posture refused takes its pose's other pairs out
+    ({}, set(), set()),  # no carry at all
+    ({"a": 3.0, "b": 3.0, "d": 3.0}, {"post a", "post b"}, set()),  # two paths failed by the steps after the search
+])
+def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(monkeypatch, connects, refuse_goal,
+                                                                                refuse_start):
+    # Five loading poses; "b" and "c" are two postures of one pose.
+    listed = [start("a"), start("b", pose=1), start("c", pose=1), start("d", pose=2), start("e", pose=3)]
+
+    def plan(processes: int):
+        carry = Carry(monkeypatch, {"listed": listed})
+        carry.connects, carry.refuse_goal = dict(connects), set(refuse_goal)
+        carry.post_fails = {label[5:] for label in refuse_goal if label.startswith("post ")}
+        asked = carry.__call__
+        # The drive in takes every pose when asked first, and refuses a posture only once its path is found.
+        monkeypatch.setattr(Carry, "__call__", lambda self, conf: (
+            "no drive path" if self.searched and self.label_of(conf) in refuse_start else asked(conf)))
+        confs, info = carry.plan(processes=processes, max_time=40.0, random_seed=5)
+        record = info["carry_search"]
+        tried = record["classes"]["horizontal/vertical/back"]
+        return (None if confs is None else [list(conf) for conf in confs], record.get("start"), record["searches"],
+                record["routes_found"], tried["goals_rejected"], tried["starts_rejected"], tried["post_failed"],
+                tried["timed_out"],
+                info.get("failure_reason"), record["timings"]["search_s"])
+
+    # Only the follow-on's time differs: a carry found in a child has its ends asked about here once more.
+    in_turn, side_by_side = plan(1), plan(3)
+    for one, other in zip(in_turn[1:], side_by_side[1:]):
+        assert one == other
+    assert (in_turn[0] is None) == (side_by_side[0] is None)
+    assert in_turn[0] is None or np.allclose(in_turn[0], side_by_side[0])
+
+
+def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_processes(monkeypatch):
+    class Drive:
+        """A drive in whose searches can run elsewhere: it takes a pose whose search came back with its label."""
+        time_limit = 8.0
+
+        def __init__(self, carry):
+            self.carry, self.expected, self.taken = carry, {}, []
+
+        def search(self, conf, time_limit=None):
+            return self.carry.label_of(conf), os.getpid()
+
+        def expect(self, conf, result):
+            self.expected[self.carry.label_of(conf)] = result
+
+        def __call__(self, conf):
+            label = self.carry.label_of(conf)
+            self.taken.append((label, self.expected.pop(label, lambda: None)()))
+            return self.carry(conf)
+
+    many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
+
+    def plan(processes: int):
+        carry = Carry(monkeypatch, {"listed": many})
+        carry.refuse_start, carry.connects = {"v1", "v2"}, {"v5": 3.0}
+        drive = Drive(carry)
+        monkeypatch.setattr(Carry, "plan", lambda self, **options: carry_search.plan_carry(
+            self.planner, "state", active_bar_id="bar", goal_ee_frames={}, home_conf=np.zeros(12),
+            loading_poses=[{"carry": "vertical", "tier": "listed"}], goal_accept=self.goal_accept,
+            start_accept=drive, pair_times=(3.0, 10.0), log=lambda line: None, **options))
+        confs, info = carry.plan(class_order=("vertical",), max_time=1000.0, processes=processes)
+        return carry, drive, confs, info["carry_search"]["classes"]["vertical"]
+
+    carry, drive, confs, tried = plan(1)
+    assert confs is not None and drive.expected == {} and all(got is None for _label, got in drive.taken)
+    ahead, drive, confs_ahead, tried_ahead = plan(3)
+    # The same questions in the same order with the same answers, and as many searches after them.
+    assert (ahead.asked, tried_ahead["drive_in"], tried_ahead["searches"]) == (
+        carry.asked, tried["drive_in"], tried["searches"])
+    assert np.allclose(confs, confs_ahead)
+    # Every pose but the first of each time the drive in is asked had its search run ahead, in another process;
+    # the searches for the carry in between end those still running (v4's and v5's).
+    assert [label for label, _got in drive.taken[:6]] == [f"v{n}" for n in range(6)]
+    assert [got is None for _label, got in drive.taken[:6]] == [True, False, False, False, True, False]
+    assert all(got[0] == label and got[1] != os.getpid() for label, got in drive.taken[:6] if got is not None)
 
 
 def test_the_next_class_gets_its_turn_only_when_a_class_gives_no_carry(monkeypatch):

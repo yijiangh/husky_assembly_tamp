@@ -102,6 +102,8 @@ class DriveIn:
         self._accepted: List[Tuple[np.ndarray, int]] = []
         # The drive paths found so far: (N, 3) waypoints of (x, y, yaw), and whether the straight move was free.
         self._paths: List[Tuple[np.ndarray, bool]] = []
+        # Per posture whose search runs elsewhere (`expect`): what to call for its result.
+        self._ahead: Dict[Tuple[int, ...], Callable[[], Any]] = {}
         if self.log is not None:
             for line in self.left_out:
                 self.log(f"  [drive-in] left out {line}")
@@ -146,6 +148,26 @@ class DriveIn:
         finally:
             self.time_limit = usual
 
+    def search(self, conf12: Sequence[float], time_limit: Optional[float] = None):
+        """The drive search for a posture alone, the slow part of an answer, for a copy of this process to run
+        ahead (`expect`).
+
+        Args:
+            conf12: The loading posture, in the order of `joint_names_12`.
+            time_limit: The search's time limit, seconds; None: the usual one.
+
+        Returns:
+            The search's result (`base_planner.lattice.plan_drive`).
+        """
+        self._sync(conf12)
+        return plan_drive(self.world, self.robot, self.station, self.goal, self.margin,
+                          self.time_limit if time_limit is None else float(time_limit))
+
+    def expect(self, conf12: Sequence[float], result: Callable[[], Any]) -> None:
+        """Say that a posture's search runs elsewhere: its answer calls `result` for what `search` returned there
+        instead of searching, when it needs a search at all; None from it, and the search runs here."""
+        self._ahead[_key(conf12)] = result
+
     def _check(self, conf12: Sequence[float]) -> Tuple[str, bool]:
         """A new posture's answer, cheapest check first; see `__call__`.
 
@@ -171,7 +193,10 @@ class DriveIn:
                     return "", False
         # ? No "boxed in at the goal" shortcut: the search may reach the goal by a turn-drive-turn from anywhere
         #   near it, so no fixed set of last moves has to be free.
-        result = plan_drive(world, robot, self.station, self.goal, self.margin, self.time_limit)
+        ahead = self._ahead.pop(_key(conf12), None)
+        result = ahead() if ahead is not None else None
+        if result is None:
+            result = plan_drive(world, robot, self.station, self.goal, self.margin, self.time_limit)
         if result.path is None:
             return f"no drive path from the station: {result.reason}", TIMED_OUT in result.reason
         self._paths.append((result.path, result.direct))

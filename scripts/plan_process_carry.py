@@ -589,7 +589,8 @@ def plan_carry(args) -> int:
                 pair_times=[float(t) for t in args.pair_times.split(",")], random_seed=args.seed,
                 class_order=class_order_for(args), grid_step_m=args.prm_walk_grid_step,
                 position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
-                round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg)
+                round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg,
+                processes=args.processes)
         else:
             confs, info = plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed,
                                                  prm_options, follow, drive)
@@ -704,6 +705,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "them, instead of walking back from the goal")
     parser.add_argument("--pair-times", default=",".join(f"{limit:g}" for limit in PAIR_TIMES),
                         help="with --starts-file: the time limit of one search, round by round (s)")
+    parser.add_argument("--processes", type=int, default=1,
+                        help="with --starts-file: a round's next pairs searched at a time, and the drive in's next "
+                             "poses, each other than the first in a forked copy of this process (1: one after the "
+                             "other)")
     parser.add_argument("--class-order", default=",".join(CLASS_ORDER),
                         help="with --starts-file: the classes of loading poses, most wanted first; 'any' for no "
                              "preference (all classes as one)")

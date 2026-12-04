@@ -183,6 +183,23 @@ def test_drive_in_keeps_its_answers_and_reuses_a_path_for_another_posture(monkey
         drive.close()
 
 
+def test_drive_in_takes_a_search_run_elsewhere_only_when_its_answer_needs_a_search(monkeypatch, model):
+    """A posture's search handed over (`expect`) stands in for the search here; a posture that drives a path
+    already found never asks for it."""
+    drive = _drive_in(monkeypatch, model, [POST])
+    try:
+        searched = drive.search(ALONG)
+        np.testing.assert_allclose(searched.path[0], START, atol=1e-9)
+        monkeypatch.setattr(drive_in, "plan_drive", lambda *args: pytest.fail("searched here"))
+        drive.expect(ALONG, lambda: searched)
+        assert drive(ALONG) == "" and drive.summary(ALONG)["points"] == [list(map(float, p)) for p in searched.path]
+        nearly = [ALONG[0] + 0.01]
+        drive.expect(nearly, lambda: pytest.fail("asked for a search it does not need"))
+        assert drive(nearly) == "" and drive.reused == 1
+    finally:
+        drive.close()
+
+
 def test_drive_in_with_the_bar_across_finds_a_detour_or_says_it_ran_out_of_time(monkeypatch, model):
     """The posture decides: the bar held across cannot drive the straight line past the post."""
     drive = _drive_in(monkeypatch, model, [POST], time_limit=LIMIT)

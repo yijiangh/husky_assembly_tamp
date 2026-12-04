@@ -53,6 +53,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     fast_collision_fn,
     new_counters,
 )
+from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE
 
 #: The classes of loading poses, most wanted first. The base is the tight part of a carry: a bar upright in front is
 #: narrowest to drive with, a bar along the robot over its back next, a bar across the front makes the robot as
@@ -175,11 +176,22 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
         List[Dict[str, Any]]: per pair ``start`` (the loading posture), ``goal`` (the goal posture on the whole
         turns nearest the start) and ``joint_distance`` (between the two, radians).
     """
+    labels: Dict[Tuple[str, bytes], ik_labels.ArmLabel] = {}
+
+    def label(arm: str, conf12: Sequence[float]) -> ik_labels.ArmLabel:
+        """An arm's IK solution at a posture, worked out once per posture of that arm: many pairs share one."""
+        q6 = np.asarray(conf12, dtype=float)[ARM_SLICE[arm]]
+        key = (arm, q6.tobytes())
+        if key not in labels:
+            labels[key] = ik_labels.arm_label(arm, q6)
+        return labels[key]
+
     pairs = []
     for start in starts:
         for goal in goals:
             near = rebranch12(goal, start["conf"], limits)
-            if not ik_labels.clear_differences(start["conf"], near):
+            # As ``ik_labels.clear_differences`` of the two postures, on the kept labels.
+            if not any(label(arm, start["conf"]).clear_differences(label(arm, near)) for arm in ARM_SLICE):
                 pairs.append({"start": start, "goal": near, "joint_distance": l2(start["conf"], near)})
     return sorted(pairs, key=lambda pair: pair["joint_distance"])
 

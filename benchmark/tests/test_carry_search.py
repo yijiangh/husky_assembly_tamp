@@ -42,6 +42,19 @@ def start(label: str, pose: int = 0, conf=None, carry: str = "horizontal") -> di
 # -----------------------------------------------------------------------------
 
 
+def test_pairs_are_those_the_ik_labels_of_the_two_postures_do_not_clearly_tell_apart():
+    rng = np.random.default_rng(0)
+    starts = [start(str(index), conf=POSTURE + rng.uniform(-1.5, 1.5, 12)) for index in range(6)]
+    goals = [POSTURE + rng.uniform(-1.5, 1.5, 12) for _ in range(6)]
+    limits = arm_limits()
+    wanted = {(s["label"], index) for s in starts for index, goal in enumerate(goals)
+              if not ik_labels.clear_differences(s["conf"], carry_search.rebranch12(goal, s["conf"], limits))}
+    pairs = carry_search.pair_up(starts, goals, limits)
+    got = {(pair["start"]["label"], next(index for index, goal in enumerate(goals) if np.allclose(
+        carry_search.rebranch12(goal, pair["start"]["conf"], limits), pair["goal"]))) for pair in pairs}
+    assert got == wanted and 0 < len(wanted) < 36
+
+
 def test_pairs_are_the_ends_on_the_same_ik_solutions_nearest_first():
     assert not ik_labels.near_singularity(POSTURE)
     near, far, other = POSTURE + 0.1, POSTURE + 0.3, POSTURE.copy()

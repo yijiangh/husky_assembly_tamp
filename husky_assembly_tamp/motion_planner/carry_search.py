@@ -502,7 +502,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                "random_seed": int(rng.integers(2 ** 31)), **search_options})
         done = perf_counter()
         # The two checks keep their own time; the steps after the search start once the ends were asked about.
-        timings["post_process_s"] += done - marks.get("asked", done)
+        marks["post_s"] = done - marks.get("asked", done)
+        timings["post_process_s"] += marks["post_s"]
         timings["search_s"] += (marks.get("asked", done) - called
                                 - (goal_verdict.seconds + start_verdict.seconds - asked_before))
         return confs, found, marks
@@ -557,6 +558,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 if pair.get("dropped"):  # its loading pose was refused since the round's list was made
                     continue
                 confs, found, marks = search(pair, min(float(limit), left))
+                # The steps after a found path come on top of the class's search time, also when they fail the path.
+                clock["until"] += marks["post_s"]
                 pair["searched"] = True
                 record["searches"] += 1
                 tried["searches"] += 1

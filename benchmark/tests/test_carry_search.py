@@ -470,6 +470,15 @@ def test_a_class_stops_searching_when_its_share_of_the_time_is_up(monkeypatch):
     assert carry.searched == [("v", 3.0), ("v", 7.0), ("b", 3.0), ("b", 7.0)]
 
 
+def test_the_steps_after_a_path_that_fail_it_do_not_take_from_the_classs_search_time(monkeypatch):
+    carry = Carry(monkeypatch)
+    carry.connects, carry.post_fails = {"a": 3.0, "b": 2.0}, {"a"}
+    confs, info = carry.plan(max_time=5.0)
+    # "a": 1 s of search and 2 s for its end, then 5 s of steps that fail it; "b" still has the 2 s that are left.
+    assert confs is not None and carry.searched == [("a", 3.0), ("b", 2.0)]
+    assert info["carry_search"]["timings"]["post_process_s"] == pytest.approx(10.0)
+
+
 @pytest.mark.parametrize("setup, reason, words", [
     (dict(goals=[]), "carry_goal_unholdable", "all 4 posture(s) at the goal pose collide"),
     (dict(goals=[], branch_pairs=0), "carry_goal_unholdable", "out of an arm's reach"),

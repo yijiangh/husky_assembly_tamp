@@ -239,3 +239,17 @@ def test_a_tree_already_far_from_its_root_is_not_grown_locally():
                               core.get_bar_feature_points(), 0.01, 0.025)
     assert grown == {"walks": 0, "nodes": 0, "reach_m": pytest.approx(core.LOCAL_REACH_M), "out": True}
     assert not walked
+
+
+def test_a_local_walk_is_a_dozen_rows_that_move_the_bars_ends_two_position_steps_at_most():
+    rng, step = np.random.default_rng(0), 0.01
+    turn_step = step / core.BAR_LENGTH  # as the search walks locally: half the angle a row turns the bar by
+    ends = [np.array([0.0, 0.0, sign * 0.5 * core.BAR_LENGTH]) for sign in (-1.0, 1.0)]
+    for _ in range(50):
+        rows = core.interpolate_bar_poses(START, core.local_target(rng, START, step, turn_step), step, turn_step)
+        assert core.LOCAL_STEPS <= len(rows) - 1 <= core.LOCAL_STEPS + 1
+        for before, after in zip(rows, rows[1:]):
+            moved = [np.linalg.norm(np.subtract(core.pp.multiply(after, (end, IDENTITY))[0],
+                                                core.pp.multiply(before, (end, IDENTITY))[0])) for end in ends]
+            # A shift moves them a step; a turn about a point on the bar, up to 0.95 bar lengths from an end, two.
+            assert max(moved) <= 2.0 * step + 1e-9

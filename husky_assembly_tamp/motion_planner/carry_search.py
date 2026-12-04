@@ -838,7 +838,11 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 # Both ends were taken, and a step after the search failed the path.
                 pair["dropped"] = True
                 tried["post_failed"].append({**what, "reason": reason})
-                log(f"[carry] a path from {start['label']} failed after the search: {reason}")
+                # Where the dense check refused it: per step's path, the row its first hit follows and the parts.
+                hits = "; ".join(f"{hit['path']} after row {hit['segment']}: {hit['pairs']}"
+                                 for hit in (found.get("dense_check") or {}).get("failed", ()))
+                log(f"[carry] a path from {start['label']} failed after the search: {reason}"
+                    + (f" ({hits}; {found['final_check']['n_waypoints']} rows found)" if hits else ""))
             elif reason in ("start_in_collision", "goal_in_collision", "search_path_collision"):
                 pair["dropped"] = True  # compas_fab's check disagrees with the fast one here: not searched again
             return None

@@ -3635,7 +3635,7 @@ def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, 
         rng (np.random.Generator): the random source.
         pose (PoseLike): the bar pose to move from, ``((x, y, z), (qx, qy, qz, qw))``.
         position_res (float): the search's position step, metres.
-        rotation_res (float): the search's rotation step, radians.
+        rotation_res (float): the walk's rotation step, radians (half the angle a row turns the bar by).
 
     Returns:
         PoseLike: the pose to walk to.
@@ -3647,7 +3647,7 @@ def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, 
     # Half the turns are about the bar's centre, the others about a point up to 0.45 bar lengths along it.
     along = rng.uniform(-0.45, 0.45) * BAR_LENGTH if rng.random() < 0.5 else 0.0
     centre = np.asarray(pp.multiply(pose, ((0.0, 0.0, along), (0.0, 0.0, 0.0, 1.0)))[0], dtype=float)
-    half = 0.5 * LOCAL_STEPS * rotation_res
+    half = LOCAL_STEPS * rotation_res  # a row turns the bar by twice the rotation step
     turn = (tuple(np.zeros(3)), tuple(np.sin(half) * direction) + (float(np.cos(half)),))
     # The turn about the world point ``centre``: there, turn, back.
     return pp.multiply((tuple(centre), (0.0, 0.0, 0.0, 1.0)), turn, (tuple(-centre), (0.0, 0.0, 0.0, 1.0)), pose)
@@ -3667,7 +3667,7 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
             (:func:`extend_toward` with the search's settings).
         feature_points (Sequence[np.ndarray]): the bar's corners, in the bar frame.
         position_res (float): the search's position step, metres.
-        rotation_res (float): the search's rotation step, radians.
+        rotation_res (float): the walks' rotation step, radians.
         deadline (Optional[float]): ``time.time()`` to stop at; None for no time limit.
 
     Returns:
@@ -3959,20 +3959,24 @@ def plan_pose_birrt(
                 # No progress this iteration; move on.
                 if grow_name == "b" and missed["b"] == STUCK_WALKS and local_growth is None and enable_ik:
                     # * The goal tree is stuck: straight walks do not leave its pocket, short local ones may.
+                    # ! A local row turns the bar about its centre so far that its ends move one position step:
+                    # ! with the search's own rotation step they move 2.5, past what stands a few mm away.
+                    turn_res = min(rotation_res, position_res / BAR_LENGTH)
+
                     def walk(source: TreeNode, pose: PoseLike) -> None:
                         nonlocal n_ik_solves
                         before = len(nodes_b)
                         reached = extend_toward(
                             nodes=nodes_b, source=source, target_pose=pose, collision_fn=collision_fn,
                             joint_collision_fn=joint_collision_fn, draw_color=(0.2, 0.45, 0.85, 0.45),
-                            use_draw=use_draw, position_res=position_res, rotation_res=rotation_res,
+                            use_draw=use_draw, position_res=position_res, rotation_res=turn_res,
                             dist_metric=dist_metric, feature_points=feature_points, feature_vecs=fvecs_b,
                             enable_ik=enable_ik, node_confs=confs_b, ik_context=ik_context,
                             joint_continuity_threshold_rad=joint_continuity_threshold_rad,
                             use_angle_normalization=use_angle_normalization)[1]
                         n_ik_solves += (len(nodes_b) - before) + (0 if reached else 1)
 
-                    grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, rotation_res,
+                    grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, turn_res,
                                          deadline=start_time + max_time)
                     if grown["walks"]:  # with none the tree was out of any pocket already
                         local_growth, way_out = grown, way_out + grown["nodes"]

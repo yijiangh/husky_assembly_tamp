@@ -7,6 +7,7 @@ the pairing uses the real IK labels. Run with::
 """
 from __future__ import annotations
 
+import inspect
 from contextlib import contextmanager
 from itertools import count
 from types import SimpleNamespace
@@ -25,6 +26,8 @@ CLASSES = ("horizontal", "vertical", "back")
 
 
 MADE = count()
+# The real search's signature: the stand-in search refuses a keyword the real one does not take.
+SEARCH_SIGNATURE = inspect.signature(api.plan_constrained_dual_arm)
 
 
 def start(label: str, pose: int = 0, conf=None, carry: str = "horizontal") -> dict:
@@ -81,6 +84,7 @@ def test_listed_poses_are_offered_at_every_roll_about_the_bar():
     assert offered[0] == listed and len(offered) == 12
     assert sorted(pose["roll_deg"] for pose in offered) == list(np.arange(-180.0, 180.0, 30.0))
     assert all(pose["source"] == "roll" and pose["midpoint"] == listed["midpoint"] for pose in offered[1:])
+    assert all(pose["label"] == f"v@{pose['roll_deg']:.0f}" for pose in offered[1:])
 
 
 def test_the_grid_holds_poses_of_the_three_classes_marked_as_grid():
@@ -97,6 +101,32 @@ def test_a_posture_is_asked_about_once_and_its_refusal_kept():
                                                                                    "too low"]
     assert len(asked) == 2 and [entry["reason"] for entry in verdicts.refused] == ["too low"]
     assert carry_search.Verdicts(None)(low) == ""
+
+
+def test_a_refusal_for_lack_of_time_is_kept_apart_and_can_be_asked_again_with_more_time():
+    class Drive:
+        time_limit, refused, again = 8.0, [], []
+
+        def __call__(self, conf):
+            reason = "no path found in 4 s" if conf[0] < 0.0 else "in collision at the goal" if conf[0] > 5.0 else ""
+            if reason:
+                self.refused.append({"reason": reason, "timed_out": conf[0] < 0.0})
+            return reason
+
+        def ask_again(self, conf, time_limit):
+            self.again.append(time_limit)
+            return ""
+
+    drive = Drive()
+    verdicts = carry_search.Verdicts(drive)
+    late, proven = -np.ones(12), 9.0 * np.ones(12)
+    assert verdicts(late) and verdicts(proven)
+    assert verdicts.timed_out(late) and not verdicts.timed_out(proven)
+    assert [entry["timed_out"] for entry in verdicts.refused] == [True, False]
+    # Only the one refused for lack of time is asked again, with three times the time; its new answer is kept.
+    assert verdicts.again(proven, 3.0) == "in collision at the goal" and drive.again == []
+    assert verdicts.again(late, 3.0) == "" and drive.again == [24.0]
+    assert verdicts(late) == "" and not verdicts.timed_out(late)
 
 
 # -----------------------------------------------------------------------------
@@ -121,7 +151,9 @@ class Carry:
         self.goals, self.branch_pairs = [POSTURE + 0.1], 4
         self.connects, self.refuse_start, self.refuse_goal, self.post_fails = {}, set(), set(), set()
         self.drive_length = {}
-        self.searched, self.asked, self.solved = [], [], []
+        # Labels the drive in refuses for lack of time, and those of them it takes when asked again.
+        self.late, self.late_passes, self.refused, self.time_limit = set(), set(), [], 8.0
+        self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
         self.now = 0.0
         monkeypatch.setattr(carry_search, "perf_counter", lambda: self.now)
         monkeypatch.setattr(carry_search, "strict_carry_state", lambda state: (state, [("bar", "mate")]))
@@ -158,6 +190,8 @@ class Carry:
 
     def search(self, planner, start_conf, *, goal_conf, accept_found, max_time, **options):
         """A search of ``max_time`` seconds from a loading posture: a path, when the posture connects by then."""
+        SEARCH_SIGNATURE.bind(planner, start_conf, goal_conf=goal_conf, accept_found=accept_found, max_time=max_time,
+                              **options)
         label = self.label_of(start_conf)
         self.searched.append((label, max_time))
         assert options["goal_turns_free"] and not options["floor"] and not options["strict_contacts"]
@@ -178,6 +212,7 @@ class Carry:
     def goal_accept(self, conf) -> str:
         label = self.searched[-1][0]
         self.asked.append(("goal", label))
+        self.ends_asked.append(conf)
         self.now += 2.0
         return "insert: no path" if label in self.refuse_goal else ""
 
@@ -186,7 +221,19 @@ class Carry:
         label = self.label_of(conf)
         self.asked.append(("start", label))
         self.now += 4.0
+        if label in self.late:
+            self.refused.append({"reason": "no path found in 4 s", "timed_out": True})
+            return "no path found in 4 s"
         return "no drive path from the station" if label in self.refuse_start else ""
+
+    def ask_again(self, conf, time_limit) -> str:
+        label = self.label_of(conf)
+        self.asked.append(("again", label, time_limit))
+        self.now += time_limit
+        if label in self.late_passes:
+            return ""
+        self.refused.append({"reason": "no path found in 12 s", "timed_out": True})
+        return "no path found in 12 s"
 
     def summary(self, conf) -> dict:
         return {"direct": False, "length_m": self.drive_length.get(self.label_of(conf), 1.0)}
@@ -220,6 +267,8 @@ def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_take
     tried = record["classes"]["horizontal/vertical/back"]
     assert tried["outcome"] == "carry" and tried["drive_passed"] == 2 and tried["pairs"] == 2
     assert [entry["passed"] for entry in tried["drive_in"]] == [True, True]
+    # The follow-on check was asked about the joints the path really ends on.
+    assert len(carry.ends_asked) == 1 and np.allclose(carry.ends_asked[0], confs[-1])
 
 
 def test_every_pair_gets_a_short_search_before_any_gets_a_long_one(monkeypatch):
@@ -230,16 +279,15 @@ def test_every_pair_gets_a_short_search_before_any_gets_a_long_one(monkeypatch):
     assert info["carry_search"]["start"]["search_limit_s"] == 10.0
 
 
-def test_the_grid_is_solved_only_once_the_listed_poses_had_their_first_round(monkeypatch):
+def test_the_grid_is_listed_when_a_classs_turn_comes_and_asked_about_before_it_is_searched(monkeypatch):
     tiers = {"listed": [start("a")], "grid": [start("g", conf=POSTURE + 0.01)]}
-    carry = Carry(monkeypatch, tiers)
-    carry.connects = {"a": 3.0}
-    assert carry.plan()[0] is not None and carry.solved == ["listed"]
     carry = Carry(monkeypatch, tiers)
     carry.connects = {"a": 10.0, "g": 10.0}
     confs, info = carry.plan()
-    assert carry.solved == ["listed", "grid"] and carry.searched == [("a", 3.0), ("g", 3.0), ("a", 10.0)]
-    assert info["carry_search"]["start"]["tier"] == "listed"
+    # The grid pose, nearer the goal posture, is asked about before the second round and leads it.
+    assert carry.solved == ["listed", "grid"] and carry.searched == [("a", 3.0), ("g", 10.0)]
+    assert carry.asked == [("start", "a"), ("start", "g"), ("goal", "g")]
+    assert info["carry_search"]["start"]["tier"] == "grid"
 
 
 def test_the_next_class_gets_its_turn_only_when_a_class_gives_no_carry(monkeypatch):
@@ -251,7 +299,7 @@ def test_the_next_class_gets_its_turn_only_when_a_class_gives_no_carry(monkeypat
     carry = Carry(monkeypatch, tiers())
     carry.connects = {"h": 3.0, "gb": 3.0, "v": 10.0}
     confs, info = carry.plan(class_order=carry_search.CLASS_ORDER)
-    assert carry.searched == [("v", 3.0), ("gv", 3.0), ("v", 10.0)]
+    assert carry.searched == [("v", 3.0), ("gv", 10.0), ("v", 10.0)]
     assert info["carry_search"]["picked_because"] == "vertical is the most wanted class"
     # The drive in was asked about every class before the first search: the back's grid too, its only poses.
     assert carry.asked[:3] == [("start", "v"), ("start", "gb"), ("start", "h")]
@@ -261,16 +309,27 @@ def test_the_next_class_gets_its_turn_only_when_a_class_gives_no_carry(monkeypat
     carry = Carry(monkeypatch, tiers())
     carry.connects = {"h": 3.0, "gb": 3.0}
     confs, info = carry.plan(class_order=carry_search.CLASS_ORDER)
-    assert carry.searched == [("v", 3.0), ("gv", 3.0), ("v", 10.0), ("gv", 10.0), ("gb", 3.0)]
+    assert carry.searched == [("v", 3.0), ("gv", 10.0), ("v", 10.0), ("gb", 3.0)]
     record = info["carry_search"]
     assert record["start"]["carry"] == "back" and record["start"]["tier"] == "grid"
-    assert record["picked_because"] == ("back is the next class after vertical: no search connected: 4 search(es) "
-                                        "in 30 s, every pair had all its rounds")
+    assert record["picked_because"] == ("back is the next class after vertical: no search connected: 3 search(es) "
+                                        "in 27 s, every pair had all its rounds")
     assert [tried["outcome"] for tried in record["classes"].values()] == ["no_route", "carry", None]
     # A class left out of the order is not used at all.
     carry = Carry(monkeypatch, tiers())
     carry.connects = {"h": 3.0}
     assert carry.plan(class_order=("vertical", "back"))[0] is None and ("h", 3.0) not in carry.searched
+    assert carry_search.failure({"goal": {"free": 1}, "classes": {}})[0] == "carry_no_class"
+
+
+def test_the_wanted_class_has_longer_searches_on_its_best_pairs_before_the_next_class(monkeypatch):
+    many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(4)]
+    carry = Carry(monkeypatch, {"listed": many + [start("b", pose=9, carry="back")]})
+    carry.connects = {"b": 3.0}
+    carry.plan(class_order=("vertical", "back"), pair_times=(3.0, 10.0, 30.0), max_time=180.0)
+    # A 90 s share: four pairs briefly, the best three for 10 s, the best one for 30 s; then the back.
+    assert carry.searched == ([(f"v{n}", 3.0) for n in range(4)] + [(f"v{n}", 10.0) for n in range(3)]
+                              + [("v0", 30.0), ("b", 3.0)])
 
 
 def test_a_class_the_drive_in_refuses_is_not_searched(monkeypatch):
@@ -281,7 +340,8 @@ def test_a_class_the_drive_in_refuses_is_not_searched(monkeypatch):
     vertical = info["carry_search"]["classes"]["vertical"]
     assert vertical["outcome"] == "no_drive_in" and vertical["searches"] == 0
     assert vertical["drive_in"][0]["reason"] == "no drive path from the station"
-    assert "vertical: the drive in refused all 1 loading pose(s) asked about" in info["carry_search"]["picked_because"]
+    assert ("vertical: the drive in took none of the 1 loading pose(s) asked about"
+            in info["carry_search"]["picked_because"])
 
 
 def test_the_poses_the_drive_in_takes_are_searched_easiest_drive_first(monkeypatch):
@@ -292,13 +352,48 @@ def test_the_poses_the_drive_in_takes_are_searched_easiest_drive_first(monkeypat
     assert carry.searched[:2] == [("far", 3.0), ("near", 3.0)]
 
 
-def test_the_drive_in_is_asked_about_a_classs_nearest_few_poses_only(monkeypatch):
+def test_the_drive_in_is_asked_about_a_few_poses_first_and_about_more_before_each_further_round(monkeypatch):
     many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
     carry = Carry(monkeypatch, {"listed": many})
     carry.plan(class_order=("vertical",))
-    asked = [f"v{n}" for n in range(carry_search.DRIVE_CHECKS)]
-    assert carry.asked == [("start", label) for label in asked]
-    assert [label for label, limit in carry.searched if limit == 3.0] == asked
+    first = [f"v{n}" for n in range(carry_search.DRIVE_CHECKS)]
+    assert carry.asked == [("start", f"v{n}") for n in range(6)]
+    # The first four are searched briefly, then the best three for longer; the two asked about later briefly.
+    assert carry.searched == ([(label, 3.0) for label in first] + [(f"v{n}", 10.0) for n in range(3)]
+                              + [("v4", 3.0), ("v5", 3.0)])
+
+
+def test_a_class_asks_the_drive_in_on_until_a_pose_is_taken(monkeypatch):
+    many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
+    carry = Carry(monkeypatch, {"listed": many})
+    carry.refuse_start, carry.connects = {f"v{n}" for n in range(5)}, {"v5": 3.0}
+    confs, info = carry.plan(class_order=("vertical",))
+    assert confs is not None and carry.searched == [("v5", 3.0)]
+    assert carry.asked[:6] == [("start", f"v{n}") for n in range(6)]
+    tried = info["carry_search"]["classes"]["vertical"]
+    assert tried["drive_passed"] == 1 and len(tried["drive_in"]) == 6
+    # The questions after the first few are within the class's share of the time: 8 s allow two more (4 s each).
+    carry = Carry(monkeypatch, {"listed": many})
+    carry.refuse_start, carry.connects = {f"v{n}" for n in range(6)}, {}
+    confs, info = carry.plan(class_order=("vertical",), max_time=8.0)
+    assert len(info["carry_search"]["classes"]["vertical"]["drive_in"]) == 6
+    assert info["failure_reason"] == "carry_starts_refused"
+
+
+def test_a_pose_refused_for_lack_of_time_is_asked_again_before_its_class_is_given_up(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical"), start("w", pose=1, carry="vertical")]})
+    carry.late, carry.late_passes, carry.connects = {"v", "w"}, {"w"}, {"w": 3.0}
+    confs, info = carry.plan(class_order=("vertical",))
+    assert confs is not None and carry.searched == [("w", 3.0)]
+    assert carry.asked[:4] == [("start", "v"), ("start", "w"), ("again", "v", 24.0), ("again", "w", 24.0)]
+    asked = info["carry_search"]["classes"]["vertical"]["drive_in"]
+    assert [(entry["passed"], entry["timed_out"], entry["asked_again"]) for entry in asked] == [
+        (False, True, False), (False, True, False), (False, True, True), (True, False, True)]
+    # Still refused: the reason says it was for lack of time, not proven.
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    carry.late = {"v"}
+    confs, info = carry.plan(class_order=("vertical",))
+    assert confs is None and "1 of them refused for lack of time only, not proven" in info["carry_search"]["why"]
 
 
 def test_another_arm_posture_of_a_taken_pose_that_cannot_drive_in_takes_the_pose_out(monkeypatch):
@@ -341,7 +436,7 @@ def test_a_class_stops_searching_when_its_share_of_the_time_is_up(monkeypatch):
     (dict(goals=[POSTURE * np.array([1, 1, -1] + [1] * 9)]), "carry_no_start_on_goal_solutions",
      "2 loading posture(s), none on the IK solutions of a goal posture"),
     (dict(refuse_start={"a", "b"}), "carry_starts_refused",
-     "the drive in refused all 2 loading pose(s) asked about (no drive path from the station)"),
+     "the drive in took none of the 2 loading pose(s) asked about, 0 of them refused for lack of time only"),
     (dict(), "carry_no_route", "no search connected: 4 search(es) in 26 s, every pair had all its rounds"),
     (dict(connects={"a": 3.0, "b": 3.0}, refuse_goal={"a", "b"}), "carry_goals_refused",
      "2 path(s) found, none kept: 2 end posture(s) refused by the follow-on check (insert: no path)"),
@@ -365,7 +460,7 @@ def test_the_failure_is_how_far_the_best_class_got(monkeypatch):
     confs, info = carry.plan(class_order=carry_search.CLASS_ORDER)
     assert confs is None and info["failure_reason"] == "carry_no_route"
     why = info["carry_search"]["why"]
-    assert why.startswith("vertical: the drive in refused all 1 loading pose(s) asked about")
+    assert why.startswith("vertical: the drive in took none of the 1 loading pose(s) asked about")
     assert "; back: no search connected: 2 search(es)" in why
     assert why.endswith("horizontal: none of its 2 loading pose(s) can be held free of collision")
 

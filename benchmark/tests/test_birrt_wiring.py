@@ -166,7 +166,7 @@ def test_a_dropped_step_says_so_in_its_own_report(monkeypatch):
     assert len(confs) == 4 and np.allclose(confs[-1], wiring.picked)
     assert [entry["step"] for entry in info["end_check"]["dropped"]] == ["smoothing", "round_corners", "densify"]
     for key in ("smooth_profile", "round_profile", "densify_profile"):
-        assert info[key]["dropped"] and info[key]["reason"] == "moved the path's end"
+        assert info[key]["dropped"] and info[key]["reason"] == "moved an end of the path"
     assert not info["round_profile"]["rounded"] and info["densify_profile"]["added"] == 0
     # A step kept says nothing of the sort.
     wiring.smoothed = None
@@ -174,6 +174,78 @@ def test_a_dropped_step_says_so_in_its_own_report(monkeypatch):
         profile_out.update(split=0, kept=3, added=0) or (poses, confs)))
     confs, info = wiring.plan(pinned=True, densify_step=0.1)
     assert "dropped" not in info["smooth_profile"] and "dropped" not in info["densify_profile"]
+
+
+def test_a_smoothing_that_moves_the_first_row_is_dropped(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = path_between(wiring.start + 0.3, wiring.picked, rows=3)
+    confs, info = wiring.plan(pinned=True)
+    assert len(confs) == 4 and np.allclose(confs[0], wiring.start)
+    assert [entry["step"] for entry in info["end_check"]["dropped"]] == ["smoothing"]
+
+
+def test_a_caller_refusing_the_found_path_stops_the_plan_before_the_steps_after_it(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = "never asked for"
+    seen = []
+    confs, info = wiring.plan(pinned=True, accept_found=lambda path: seen.append(path) or "cannot retreat")
+    assert confs is None and info["failure_reason"] == "path_refused" and info["refused"] == "cannot retreat"
+    # The caller is asked about the joints the search's path really has, its last row the end.
+    assert len(seen) == 1 and np.allclose(seen[0][-1], wiring.picked) and np.allclose(seen[0][0], wiring.start)
+    assert "smooth_profile" not in info
+    # A path the caller takes goes on, its end pinned through the steps after it.
+    wiring.smoothed = None
+    confs, info = wiring.plan(pinned=False, accept_found=lambda path: "")
+    assert confs is not None and "refused" not in info
+
+
+def test_pinned_goal_joints_can_leave_the_search_its_whole_turns(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    confs, info = wiring.plan(pinned=True, goal_turns_free=True)
+    assert confs is not None and wiring.asked["goal_turns_free"] is True
+    assert np.allclose(wiring.asked["goal_conf"], wiring.picked)
+
+
+def test_a_path_colliding_between_its_rows_at_every_stage_fails_the_dense_check(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    between = lambda conf, *args: 0.63 < conf[0] < 0.67  # noqa: E731  (the rows are at 0.5, 0.6, 0.7 and 0.8)
+    between.explain = lambda conf: [("bar", "post")]
+    monkeypatch.setattr(api, "_search_collision_fn", lambda *args: between)
+    confs, info = wiring.plan(pinned=True, dense_check_step_deg=1.0)
+    assert confs is None and info["failure_reason"] == "dense_check_collision"
+    assert [failed["path"] for failed in info["dense_check"]["failed"]] == ["smoothed", "search"]
+    assert info["dense_check"]["failed"][0]["pairs"] == [("bar", "mate")]  # named by the full check
+    # Without the check the same path is handed back.
+    assert wiring.plan(pinned=True)[0] is not None
+
+
+def test_a_dense_check_falling_back_to_an_earlier_stage_splits_that_stage_and_says_which_steps_went(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    high = lambda conf, *args: conf[1] > 2.0  # noqa: E731
+    high.explain = lambda conf: [("bar", "post")]
+    monkeypatch.setattr(api, "_search_collision_fn", lambda *args: high)
+    split = []
+
+    def rounded(path_poses, path_confs, *, profile_out, **_kwargs):
+        profile_out.update(rounded=True, reason=None, radii=[0.05], rounds=1, wall_s=0.0)
+        poses, confs = path_between(wiring.start, wiring.picked, rows=5)
+        confs[2][1] = 5.0  # the rounded path swings through something
+        return poses, confs
+
+    def densified(path_poses, path_confs, *, profile_out, **_kwargs):
+        split.append(len(path_confs))
+        profile_out.update(split=1, kept=2, added=1)
+        return path_poses, path_confs
+
+    monkeypatch.setattr(smooth, "round_dual_arm_pose_path", rounded)
+    monkeypatch.setattr(smooth, "densify_dual_arm_path", densified)
+    confs, info = wiring.plan(pinned=True, round_corners={}, densify_step=0.1, dense_check_step_deg=1.0)
+    # The rounded path (5 rows) and its split collide; the smoothed one (4 rows) is free, and is split again.
+    assert len(confs) == 4 and split == [5, 4]
+    assert info["dense_check"]["used"] == "smoothed, densified"
+    assert [failed["path"] for failed in info["dense_check"]["failed"]] == ["densified", "rounded"]
+    assert info["round_profile"]["dropped"] and not info["round_profile"]["rounded"]
+    assert "dropped" not in info["densify_profile"] and info["densify_profile"]["added"] == 1
 
 
 def test_a_path_off_pinned_goal_joints_is_flagged_not_failed(monkeypatch):

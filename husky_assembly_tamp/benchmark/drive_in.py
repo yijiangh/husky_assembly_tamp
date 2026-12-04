@@ -129,6 +129,23 @@ class DriveIn:
             self.log(f"  [drive-in] {self._verdicts[key] or 'a drive path exists'}")
         return self._verdicts[key]
 
+    def ask_again(self, conf12: Sequence[float], time_limit: float) -> str:
+        """Ask about a posture once more with another time limit for the search: for one refused for lack of time.
+
+        Args:
+            conf12: The loading posture, in the order of `joint_names_12`.
+            time_limit: The search's time limit for this question, seconds.
+
+        Returns:
+            str: As `__call__`.
+        """
+        usual, self.time_limit = self.time_limit, float(time_limit)
+        self._verdicts.pop(_key(conf12), None)
+        try:
+            return self(conf12)
+        finally:
+            self.time_limit = usual
+
     def _check(self, conf12: Sequence[float]) -> Tuple[str, bool]:
         """A new posture's answer, cheapest check first; see `__call__`.
 

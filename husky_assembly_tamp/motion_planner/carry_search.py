@@ -3,17 +3,22 @@
 The search needs both ends given, on the same IK solutions. :func:`plan_carry` finds them, by four rules:
 
 1. The classes of loading poses are tried in a wanted order (``CLASS_ORDER``).
-2. The drive in comes first: before any search, the best few loading poses of every class are asked about
-   (``start_accept``: can the base drive in with the arms like this?) and those that pass are ranked by how easily.
+2. The drive in comes first: no loading pose is searched from before ``start_accept`` took it (can the base drive
+   in with the arms like this?). The best few poses of every class are asked before any search; a class asks on,
+   in rank order, while it has none that drives in and before each further round of searches (``DRIVE_CHECKS``).
+   A refusal for lack of time is kept apart from a proven one and asked again with more time before a class is
+   given up for its drive in.
 3. Within a class the loading pose is picked by the goal: its posture must be on the same IK solutions
-   (``ik_labels``) as a collision-free posture at the goal pose, nearest in joint space first. The roll about the
-   bar's axis is free: the listed poses are offered with every roll, then the class's grid of midpoints.
+   (``ik_labels``) as a collision-free posture at the goal pose. Pairs are ranked: a straight drive in first,
+   then both ends with room to the joint limits, the shorter drive, the nearer in joint space. The roll about the
+   bar's axis is free: the listed poses are offered with every roll, and so is the class's grid of midpoints.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?).
 
-A pair is searched briefly first (``PAIR_TIMES``); the steps after the search run on the first path whose two ends
-are taken (``api.plan_constrained_dual_arm``).
+A class's searches go in rounds (``PAIR_TIMES``, ``PAIRS_PER_ROUND``): many pairs briefly, then the best few for
+longer, so the wanted class has its long searches too before the next class is tried. The steps after the search
+run on the first path whose two ends are taken (``api.plan_constrained_dual_arm``).
 
 ! Imports the roadmap package for the postures (``sampling.expand_bar_pose``); it reads no roadmap.
 """
@@ -53,14 +58,18 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
 #: narrowest to drive with, a bar along the robot over its back next, a bar across the front makes the robot as
 #: wide as the bar.
 CLASS_ORDER = ("vertical", "back", "horizontal")
-#: Time limits of one search, seconds, round by round: every pair of a class gets the first before any gets the
-#: second. A search that finds a path mostly does so within a few seconds.
+#: Time limits of one search, seconds, round by round. A search that finds a path mostly does so within a few
+#: seconds.
 PAIR_TIMES = (3.0, 10.0, 30.0)
-#: Pairs searched per round in one tier of a class (the best ranked ones).
-PAIRS_PER_ROUND = 10
-#: Loading poses of one tier of a class the drive in is asked about (the nearest to a goal posture): a refusal
-#: costs base searches that run out of time.
+#: The best ranked pairs of a class searched in each round: with ``PAIR_TIMES`` a class's three rounds take up to
+#: 30 s each, so an even share of 180 s (60 s) reaches the 10 s searches of its best pairs.
+PAIRS_PER_ROUND = (10, 3, 1)
+#: Loading poses of a class the drive in is asked about at a time (the best ranked first): before any search, and
+#: again before each further round. A refusal costs base searches that run out of time.
 DRIVE_CHECKS = 4
+#: Loading poses refused for lack of time that are asked again, and with how many times the time limit, before a
+#: class is given up for its drive in.
+DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
 #: Rolls about the bar's axis every listed loading pose is offered with, degrees (``carry.ROLL_STEP_DEG`` apart).
 ROLLS_DEG = tuple(np.arange(-180.0, 180.0, ROLL_STEP_DEG))
 #: Joints closer than this, radians, are the same posture to ``goal_accept`` and ``start_accept``.
@@ -85,12 +94,12 @@ def grid_poses(step_m: float) -> List[Dict[str, Any]]:
 
 def with_rolls(poses: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Listed loading poses, each followed by itself at every other roll about the bar (``ROLLS_DEG``, source
-    ``roll``)."""
+    ``roll``, the roll added to the label)."""
     out = []
     for pose in poses:
         out.append(dict(pose))
-        out.extend({**pose, "roll_deg": float(roll), "source": "roll"} for roll in ROLLS_DEG
-                   if abs((roll - pose["roll_deg"] + 180.0) % 360.0 - 180.0) > 1e-6)
+        out.extend({**pose, "roll_deg": float(roll), "source": "roll", "label": f"{pose.get('label', '')}@{roll:.0f}"}
+                   for roll in ROLLS_DEG if abs((roll - pose["roll_deg"] + 180.0) % 360.0 - 180.0) > 1e-6)
     return out
 
 
@@ -178,26 +187,61 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
 class Verdicts:
     """A caller's say on postures (``goal_accept``, ``start_accept``), each posture asked once and timed.
 
+    A refusal for lack of time is not a proof. The caller's say has one when its own ``refused`` list marks its
+    latest refusal ``timed_out`` (``DriveIn``); :meth:`again` asks such a posture once more with more time, when
+    the caller's say has ``ask_again(conf, time_limit)`` and ``time_limit``.
+
     Attributes:
         seconds (float): time spent asking.
-        refused (List[Dict[str, Any]]): per refused posture, in the order asked: ``conf`` and ``reason``.
+        refused (List[Dict[str, Any]]): per refused posture, in the order asked: ``conf``, ``reason`` and
+            ``timed_out``.
     """
 
     def __init__(self, accept: Optional[Callable[[np.ndarray], str]]) -> None:
         self.accept, self.seconds, self.refused = accept, 0.0, []
         self._known: Dict[Tuple[int, ...], str] = {}
+        self._timed_out: set = set()
+
+    @staticmethod
+    def _key(conf12: Sequence[float]) -> Tuple[int, ...]:
+        return tuple(int(round(float(value) / SAME_POSTURE)) for value in conf12)
+
+    def timed_out(self, conf12: Sequence[float]) -> bool:
+        """Whether the posture was refused for lack of time only."""
+        return self._key(conf12) in self._timed_out
+
+    def _note(self, key: Tuple[int, ...], conf12: Sequence[float], reason: str) -> None:
+        """Keep an answer; a refusal with whether it was for lack of time."""
+        self._known[key] = reason
+        self._timed_out.discard(key)
+        if reason:
+            latest = (getattr(self.accept, "refused", None) or [{}])[-1]
+            timed_out = bool(latest.get("timed_out")) and latest.get("reason") == reason
+            if timed_out:
+                self._timed_out.add(key)
+            self.refused.append({"conf": [float(v) for v in conf12], "reason": reason, "timed_out": timed_out})
+
+    def again(self, conf12: Sequence[float], factor: float) -> str:
+        """Ask once more about a posture refused for lack of time, with ``factor`` times the time; else as before."""
+        key = self._key(conf12)
+        if key in self._timed_out and hasattr(self.accept, "ask_again"):
+            started = perf_counter()
+            reason = str(self.accept.ask_again(np.asarray(conf12, dtype=float),
+                                               factor * float(self.accept.time_limit)) or "")
+            self.seconds += perf_counter() - started
+            self._note(key, conf12, reason)
+        return self._known.get(key, "")
 
     def __call__(self, conf12: Sequence[float]) -> str:
         """"" when the posture is taken (or there is nobody to ask), else why not."""
         if self.accept is None:
             return ""
-        key = tuple(int(round(float(value) / SAME_POSTURE)) for value in conf12)
+        key = self._key(conf12)
         if key not in self._known:
             started = perf_counter()
-            self._known[key] = str(self.accept(np.asarray(conf12, dtype=float)) or "")
+            reason = str(self.accept(np.asarray(conf12, dtype=float)) or "")
             self.seconds += perf_counter() - started
-            if self._known[key]:
-                self.refused.append({"conf": [float(v) for v in conf12], "reason": self._known[key]})
+            self._note(key, conf12, reason)
         return self._known[key]
 
 
@@ -223,30 +267,34 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         start_state: the carry's start state; the robot's joints in it do not matter.
         active_bar_id (str): the carried bar's rigid-body name.
         goal_ee_frames (Dict[str, Any]): the goal flange frames, ``left`` and ``right``.
-        loading_poses (Sequence[Dict[str, Any]]): the listed loading poses (:func:`start_postures`); each class's
-            first tier is its listed poses at every roll, its second the class grid.
+        loading_poses (Sequence[Dict[str, Any]]): the listed loading poses (:func:`start_postures`), offered at
+            every roll; the class grid is added when a class's turn comes (or before, when its listed poses give
+            no pair).
         home_conf (Sequence[float]): the robot's home joints (twelve).
         goal_accept (Optional[Callable[[np.ndarray], str]]): asked about the joints a found path ends on: "" to
             take them, or why not.
         start_accept (Optional[Callable[[np.ndarray], str]]): asked the same about loading postures, before the
             searches. When it has a ``summary(conf)`` giving ``direct`` and ``length_m`` (``DriveIn``), the poses
             it takes are ranked by them: a straight drive first, then the shortest.
-        max_time (float): the time for the searches, seconds, shared evenly by the classes still to try; the
-            drive-in checks before them and the steps after an accepted path come on top.
-        pair_times (Sequence[float]): the time limit of one search, round by round, seconds.
+        max_time (float): the time for the searches, seconds, shared evenly by the classes still to try. Listing
+            postures, the drive-in checks (per class at most its share again once its turn has come) and the
+            steps after an accepted path come on top.
+        pair_times (Sequence[float]): the time limit of one search, round by round, seconds; round by round the
+            best ``PAIRS_PER_ROUND`` pairs are searched. Pairs of loading poses asked about later get the first.
         class_order (Optional[Sequence[str]]): the classes of loading poses, most wanted first; a class left out
             is not used. None: no preference, all classes as one.
         grid_step_m (float): spacing of the class grid's midpoints, metres; 0 for no grid.
         random_seed (Optional[int]): makes the searches' seeds; None draws new ones every run.
         log (Callable[[str], None]): gets a line per step.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
-            ``dense_check_step_deg``, ``sample_fn``, ...).
+            ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
     Returns:
         Tuple[Optional[List[np.ndarray]], Dict[str, Any]]: the path (None when no carry was found) and the info
         of the search that made it, with ``carry_search``: ``goal`` (branch pairs and free postures), ``classes``
-        (per class, in the order tried: poses, postures, pairs, ``drive_in`` per pose asked about, searches, paths
-        found, refusals, seconds and ``outcome``: ``carry`` or a key of ``OUTCOMES``), ``picked_because``,
+        (per class, in the order tried: poses, postures, pairs, ``drive_in`` per pose asked about (``timed_out``
+        when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, seconds
+        and ``outcome``: ``carry`` or a key of ``OUTCOMES``), ``picked_because``,
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
@@ -254,6 +302,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         found paths failed the same way), and ``carry_search["why"]`` says it class by class.
     """
     wall = perf_counter()
+    search_options.setdefault("dense_check_step_deg", 0.1)
     strict_state, removed = strict_carry_state(start_state)
     with floor_added(planner, strict_state) as state:
         confs, info = _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf,
@@ -311,40 +360,63 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                  "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [], "seconds": 0.0,
                  "timed_out": False, "outcome": None}
         record["classes"]["/".join(carries)] = tried
-        classes["/".join(carries)] = {"tiers": [tier for tier in tiers if tier[1]], "pairs": [], "tried": tried}
+        # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
+        # of time; pairs: the ranked pairs of the poses the drive in took.
+        classes["/".join(carries)] = {"tiers": [tier for tier in tiers if tier[1]], "waiting": [], "late": [],
+                                      "pairs": [], "tried": tried}
 
     def add_tier(name: str) -> None:
-        """Rules 2 and 3 for a class's next tier of loading poses: the pairs on a goal posture's IK solutions, the
-        drive in asked about the nearest few poses, and the pairs of the poses it takes, easiest drive first."""
-        tried, phase, drive_before = classes[name]["tried"], perf_counter(), start_verdict.seconds
-        tier, poses = classes[name]["tiers"].pop(0)
+        """Rule 3 for a class's next tier of loading poses: the pairs on a goal posture's IK solutions, pose by
+        pose, waiting for the drive in: poses with room to the joint limits first, then the nearest the goal."""
+        cls, phase = classes[name], perf_counter()
+        tier, poses = cls["tiers"].pop(0)
         starts = start_postures(tools, world_from_robot, poses, counters)
-        pairs = pair_up(starts, goals, model.limits)
-        ease: Dict[int, Optional[Tuple[bool, float]]] = {}  # loading pose -> how easily it drives in; None: refused
         for start in starts:
             start["tier"] = tier
+        pairs = pair_up(starts, goals, model.limits)
+        by_pose: Dict[int, List[Dict[str, Any]]] = {}
         for pair in pairs:
-            start = pair["start"]
-            if start["pose"] in ease:
-                continue
-            if len(ease) >= DRIVE_CHECKS * width:
-                break
-            why_not = start_verdict(start["conf"])
-            drive = how_easily(start["conf"]) if how_easily is not None and not why_not else {}
-            ease[start["pose"]] = None if why_not else (not drive.get("direct", False), drive.get("length_m", 0.0))
-            tried["drive_in"].append({key: start[key] for key in ("carry", "label", "source", "midpoint", "roll_deg")}
-                                     | {"tier": tier, "passed": not why_not, "reason": why_not,
-                                        "direct": drive.get("direct"), "length_m": drive.get("length_m")})
-        kept = [pair for pair in pairs if ease.get(pair["start"]["pose"]) is not None]
-        classes[name]["pairs"].append(sorted(kept, key=lambda pair: (ease[pair["start"]["pose"]],
-                                                                     pair["joint_distance"])))
-        passed = sum(1 for verdict in ease.values() if verdict is not None)
-        for key, more in (("poses", len(poses)), ("start_postures", len(starts)), ("pairs", len(pairs)),
-                          ("drive_passed", passed)):
-            tried[key] += more
-        timings["enumerate_s"] += perf_counter() - phase - (start_verdict.seconds - drive_before)
+            pair["cramped"] = bool(api._near_limits(pair["start"]["conf"], names)
+                                   or api._near_limits(pair["goal"], names))
+            by_pose.setdefault(pair["start"]["pose"], []).append(pair)
+        cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()),
+                                key=lambda group: min((pair["cramped"], pair["joint_distance"]) for pair in group))
+        for key, more in (("poses", len(poses)), ("start_postures", len(starts)), ("pairs", len(pairs))):
+            cls["tried"][key] += more
+        timings["enumerate_s"] += perf_counter() - phase
         log(f"[carry] {name}, {tier}: {len(poses)} loading pose(s), {len(starts)} free posture(s), {len(pairs)} "
-            f"pair(s) on a goal posture's IK solutions; the drive in takes {passed} of {len(ease)} pose(s) asked")
+            f"pair(s) on a goal posture's IK solutions, from {len(by_pose)} pose(s)")
+
+    def ask(name: str, count: int, again: bool = False) -> None:
+        """Rule 2: ask the drive in about a class's next best waiting poses (``again``: about those refused for
+        lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked: a straight
+        drive first, ends with room to the joint limits, the shorter drive, the nearer in joint space."""
+        cls, tried = classes[name], classes[name]["tried"]
+        source, passed = cls["late"] if again else cls["waiting"], 0
+        asked = min(count, len(source))
+        for group in [source.pop(0) for _ in range(asked)]:
+            start = group[0]["start"]
+            why_not = (start_verdict.again(start["conf"], DRIVE_RETRY_FACTOR) if again
+                       else start_verdict(start["conf"]))
+            late = bool(why_not) and start_verdict.timed_out(start["conf"])
+            drive = how_easily(start["conf"]) if how_easily is not None and not why_not else {}
+            tried["drive_in"].append({key: start[key] for key in ("carry", "label", "source", "midpoint", "roll_deg")}
+                                     | {"tier": start["tier"], "passed": not why_not, "reason": why_not,
+                                        "timed_out": late, "asked_again": again,
+                                        "direct": drive.get("direct"), "length_m": drive.get("length_m")})
+            if why_not:
+                if late and not again:
+                    cls["late"].append(group)
+                continue
+            passed += 1
+            for pair in group:
+                pair["ease"] = (not drive.get("direct", False), drive.get("length_m", 0.0))
+            cls["pairs"] = sorted(cls["pairs"] + group, key=lambda pair: (
+                pair["ease"][0], pair["cramped"], pair["ease"][1], pair["joint_distance"]))
+        tried["drive_passed"] += passed
+        if asked:
+            log(f"[carry] {name}: the drive in takes {passed} of {asked} loading pose(s) asked"
+                + (" again with more time" if again else ""))
 
     def search(pair: Dict[str, Any], limit: float):
         """One search for a pair, its ends asked about, and the steps after it when they are taken."""
@@ -373,70 +445,101 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                                 - (goal_verdict.seconds + start_verdict.seconds - asked_before))
         return confs, found, marks
 
-    def search_class(name: str, until: float):
-        """Rounds of searches over a class's pairs until a path's two ends are taken, or its time is up."""
-        tried, tiers = classes[name]["tried"], classes[name]["pairs"]
-        for limit in pair_times:
-            for tier in range(2):
-                if tier == len(tiers):
-                    if not classes[name]["tiers"]:
-                        break
-                    add_tier(name)  # the grid, once the listed poses had their first round
-                for pair in [pair for pair in tiers[tier] if not pair.get("dropped")][:PAIRS_PER_ROUND * width]:
-                    start = pair["start"]
-                    left = until - perf_counter()
-                    if left <= 0.0:
-                        tried["timed_out"] = True
-                        return None
-                    if pair.get("dropped"):  # its loading pose was refused since the round's list was made
-                        continue
-                    confs, found, marks = search(pair, min(float(limit), left))
-                    record["searches"] += 1
-                    tried["searches"] += 1
-                    what = {key: start[key] for key in ("carry", "label", "source", "tier")}
-                    reason = str(found.get("failure_reason") or "")
-                    if "found" in marks:
-                        record["routes_found"] += 1
-                        tried["routes_found"] += 1
-                    if confs is not None:
-                        record["start"] = {**what, "midpoint": start["midpoint"], "roll_deg": start["roll_deg"],
-                                           "joint_distance": pair["joint_distance"], "search_limit_s": float(limit),
-                                           "searches_before": record["searches"] - 1}
-                        return confs, found
-                    if marks.get("refused") == "goal":
-                        pair["dropped"] = True
-                        tried["goals_rejected"].append({**what, "reason": found.get("refused")})
-                        log(f"[carry] end posture of a path from {start['label']} refused: {found.get('refused')}")
-                    elif marks.get("refused") == "start":
-                        # This arm posture cannot drive in where the one asked about first could: the pose goes.
-                        for other in tiers[tier]:
-                            other["dropped"] = other.get("dropped") or other["start"]["pose"] == start["pose"]
-                        tried["starts_rejected"].append({**what, "reason": found.get("refused")})
-                        log(f"[carry] loading posture {start['label']} refused: {str(found.get('refused'))[:160]}")
-                    elif "found" in marks:
-                        # Both ends were taken, and a step after the search failed the path.
-                        pair["dropped"] = True
-                        tried["post_failed"].append({**what, "reason": reason})
-                        log(f"[carry] a path from {start['label']} failed after the search: {reason}")
-                    elif reason in ("start_in_collision", "goal_in_collision"):
-                        pair["dropped"] = True  # compas_fab's check of the ends disagrees with the fast one
-        return None
+    def search_class(name: str, share: float):
+        """A class's turn: the rest of its drive-in questions, then rounds of searches over its pairs until a path's
+        two ends are taken or its share of the search time is up. Returns the carry (or None) and the search time
+        used, seconds."""
+        cls = classes[name]
+        # * Rule 2 before this class's searches: all its loading poses listed, and while none drives in the drive
+        # * in is asked on, in rank order, then again with more time about those refused for lack of it.
+        drive_until = perf_counter() + share
+        while cls["tiers"]:
+            add_tier(name)
+        while not cls["pairs"] and cls["waiting"] and perf_counter() < drive_until:
+            ask(name, 1)
+        if not cls["pairs"]:
+            ask(name, DRIVE_RETRIES, again=True)
+        clock = {"until": perf_counter() + share}
+        result = rounds(name, clock, drive_until)
+        return result, max(0.0, share - (clock["until"] - perf_counter()))
+
+    def rounds(name: str, clock: Dict[str, float], drive_until: float):
+        """The rounds of searches of a class's turn: round by round the best pairs, each round longer and on
+        fewer; before each further round the drive in is asked about more poses (not on the search time), and
+        once the rounds are through, pairs of newly taken poses are searched while there are any."""
+        cls, tried = classes[name], classes[name]["tried"]
+        done = 0
+        while True:
+            if done:
+                paused = perf_counter()
+                if paused < drive_until:
+                    ask(name, DRIVE_CHECKS * width)
+                clock["until"] += perf_counter() - paused
+            new_only = done >= len(pair_times)
+            limit = pair_times[0 if new_only else done]
+            count = PAIRS_PER_ROUND[0 if new_only else min(done, len(PAIRS_PER_ROUND) - 1)] * width
+            chosen = [pair for pair in cls["pairs"]
+                      if not pair.get("dropped") and not (new_only and pair.get("searched"))][:count]
+            if new_only and not chosen and not (cls["waiting"] and perf_counter() < drive_until):
+                return None
+            done += 1
+            for pair in chosen:
+                start = pair["start"]
+                left = clock["until"] - perf_counter()
+                if left <= 0.0:
+                    tried["timed_out"] = True
+                    return None
+                if pair.get("dropped"):  # its loading pose was refused since the round's list was made
+                    continue
+                confs, found, marks = search(pair, min(float(limit), left))
+                pair["searched"] = True
+                record["searches"] += 1
+                tried["searches"] += 1
+                what = {key: start[key] for key in ("carry", "label", "source", "tier")}
+                reason = str(found.get("failure_reason") or "")
+                if "found" in marks:
+                    record["routes_found"] += 1
+                    tried["routes_found"] += 1
+                if confs is not None:
+                    record["start"] = {**what, "midpoint": start["midpoint"], "roll_deg": start["roll_deg"],
+                                       "joint_distance": pair["joint_distance"], "near_a_joint_limit": pair["cramped"],
+                                       "search_limit_s": float(limit), "searches_before": record["searches"] - 1}
+                    return confs, found
+                if marks.get("refused") == "goal":
+                    pair["dropped"] = True
+                    tried["goals_rejected"].append({**what, "reason": found.get("refused")})
+                    log(f"[carry] end posture of a path from {start['label']} refused: {found.get('refused')}")
+                elif marks.get("refused") == "start":
+                    # This arm posture cannot drive in where the one asked about first could: the pose goes.
+                    for other in cls["pairs"]:
+                        same = (other["start"]["tier"], other["start"]["pose"]) == (start["tier"], start["pose"])
+                        other["dropped"] = other.get("dropped") or same
+                    tried["starts_rejected"].append({**what, "reason": found.get("refused")})
+                    log(f"[carry] loading posture {start['label']} refused: {str(found.get('refused'))[:160]}")
+                elif "found" in marks:
+                    # Both ends were taken, and a step after the search failed the path.
+                    pair["dropped"] = True
+                    tried["post_failed"].append({**what, "reason": reason})
+                    log(f"[carry] a path from {start['label']} failed after the search: {reason}")
+                elif reason in ("start_in_collision", "goal_in_collision"):
+                    pair["dropped"] = True  # compas_fab's check of the ends disagrees with the fast one
 
     def finish_times() -> None:
         timings["follow_on_s"], timings["drive_in_s"] = goal_verdict.seconds, start_verdict.seconds
 
-    # * Rule 2: the drive in first, for every class (its grid too when its listed poses give nothing to search).
+    # * Rule 2: the drive in first, for every class (its grid too when its listed poses give no pair).
     for name in classes:
-        while classes[name]["tiers"] and not any(classes[name]["pairs"]):
+        while classes[name]["tiers"] and not classes[name]["waiting"]:
             add_tier(name)
+        ask(name, DRIVE_CHECKS * width)
     timings["drive_first_s"] = start_verdict.seconds
 
-    # * Rules 3 and 4: class by class, each with an even share of the time that is left.
-    started = perf_counter()
+    # * Rules 3 and 4: class by class, each with an even share of the search time that is left.
+    spent = 0.0
     for index, name in enumerate(classes):
         tried, began = classes[name]["tried"], perf_counter()
-        share = (max_time - (began - started)) / (len(classes) - index)
-        result = search_class(name, began + share)
+        result, used = search_class(name, (max_time - spent) / (len(classes) - index))
+        spent += used
         tried["seconds"] = perf_counter() - began
         if result is not None:
             tried["outcome"] = "carry"
@@ -468,7 +571,12 @@ def class_text(tried: Dict[str, Any]) -> str:
         return f"{tried['start_postures']} loading posture(s), none on the IK solutions of a goal posture"
     if outcome == "no_drive_in":
         refused = [entry for entry in tried["drive_in"] if not entry["passed"]]
-        return f"the drive in refused all {len(refused)} loading pose(s) asked about ({reasons(refused)})"
+        def pose(entry) -> tuple:
+            return (entry["tier"], entry["label"], tuple(entry["midpoint"]), entry["roll_deg"])
+
+        late, poses = len({pose(entry) for entry in refused if entry["timed_out"]}), len(set(map(pose, refused)))
+        return (f"the drive in took none of the {poses} loading pose(s) asked about, {late} of them refused for "
+                f"lack of time only, not proven ({reasons(refused)})")
     spent = (f"{tried['searches']} search(es) in {tried['seconds']:.0f} s, "
              + ("its time ran out" if tried["timed_out"] else "every pair had all its rounds"))
     if outcome == "no_route":
@@ -487,6 +595,8 @@ def failure(record: Dict[str, Any]) -> Tuple[str, str]:
         return "carry_goal_unholdable", (
             "the goal pose is out of an arm's reach" if not goal["branch_pairs"] else
             f"all {goal['branch_pairs']} posture(s) at the goal pose collide")
+    if not record["classes"]:
+        return "carry_no_class", "no class of loading poses was asked for"
     furthest = max((tried["outcome"] for tried in record["classes"].values()), key=list(OUTCOMES).index)
     reason = OUTCOMES[furthest]
     if furthest == "refused":

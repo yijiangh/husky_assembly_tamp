@@ -1098,13 +1098,16 @@ def plan_free_dual_arm(
 #: A step after the search may move the path's last joints this far (radians): solver noise, far under one step.
 END_TOLERANCE_RAD = 1e-3
 #: Each step after the search: its report in a plan's info, and what that report says once the step is dropped.
+#: The step that makes each stage of a path handed to the dense check.
+_STAGE_STEPS = {"smoothed": "smoothing", "rounded": "round_corners", "densified": "densify"}
 _STEP_PROFILES = {"smoothing": ("smooth_profile", {}), "round_corners": ("round_profile", {"rounded": False}),
                   "densify": ("densify_profile", {"split": 0, "added": 0})}
 
 
 def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], after: Tuple[Any, Any],
                       turns_free: bool) -> Tuple[Any, Any]:
-    """A path after a post-processing step, or the path before it when the step moved the end off the goal joints.
+    """A path after a post-processing step, or the path before it when the step moved the end off the goal joints
+    or the first row off the start joints.
 
     Args:
         info (Dict[str, Any]): the plan's info; a dropped step is named in ``info["end_check"]["dropped"]``, its
@@ -1115,20 +1118,21 @@ def _unless_end_moved(info: Dict[str, Any], step: str, before: Tuple[Any, Any], 
         turns_free (bool): whole turns between the two ends do not count as moved.
 
     Returns:
-        Tuple[Any, Any]: ``after`` when its last joints are within ``END_TOLERANCE_RAD`` of ``before``'s, else
-        ``before``.
+        Tuple[Any, Any]: ``after`` when its last joints, and its first, are within ``END_TOLERANCE_RAD`` of
+        ``before``'s, else ``before``.
     """
     gap = np.asarray(after[1][-1], dtype=float) - np.asarray(before[1][-1], dtype=float)
     if turns_free:
         gap -= 2.0 * np.pi * np.round(gap / (2.0 * np.pi))
-    moved = float(np.max(np.abs(gap)))
+    first = np.asarray(after[1][0], dtype=float) - np.asarray(before[1][0], dtype=float)
+    moved = float(max(np.max(np.abs(gap)), np.max(np.abs(first))))
     check = info.setdefault("end_check", {"tolerance_rad": END_TOLERANCE_RAD, "dropped": []})
     if moved <= END_TOLERANCE_RAD:
         return after
     check["dropped"].append({"step": step, "moved_rad": moved})
     key, undone = _STEP_PROFILES[step]
     if key in info:
-        info[key].update(undone, dropped=True, reason="moved the path's end")
+        info[key].update(undone, dropped=True, reason="moved an end of the path")
     info["path_poses"] = before[0]
     return before
 
@@ -1902,6 +1906,29 @@ def plan_constrained_dual_arm(
                 info["failure_reason"] = "dense_check_collision"
                 planner.set_robot_cell_state(start_state)
                 return None, info
+            # The steps after the kept stage did not make the path: their reports say so.
+            made = [name for name, _poses, _confs in stages]
+            later = made[made.index(report["used"]) + 1:]
+            for name in later:
+                key, undone = _STEP_PROFILES[_STAGE_STEPS[name]]
+                if key in info:
+                    info[key].update(undone, dropped=True, reason="collides between its rows (dense check)")
+            if later and densify_step != 0.0:
+                # * An earlier stage has large joint steps still: split them, and keep that when it is free too.
+                again = _unless_end_moved(info, "densify", kept, _densify(
+                    info, kept[0], kept[1], post_scene, joint_collision_fn, post_threshold, densify_step),
+                    end_turns_free)
+                split, split_report = _latest_dense_free(
+                    [(f"{report['used']}, densified", again[0], again[1])],
+                    lambda dense: [search_collision_fn(conf) for conf in dense], dense_check_step_deg,
+                    joint_collision_fn.explain)
+                report["failed"].extend(split_report["failed"])
+                if split is not None:
+                    kept, report["used"], report["n_points"] = split, split_report["used"], split_report["n_points"]
+                else:
+                    info["densify_profile"].update(_STEP_PROFILES["densify"][1], dropped=True,
+                                                   reason="collides between its rows (dense check)")
+                report["wall_s"] = perf_counter() - check_start
             path_poses, path_confs = kept
             info["path_poses"] = path_poses
 

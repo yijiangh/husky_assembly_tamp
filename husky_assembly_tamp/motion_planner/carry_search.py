@@ -28,6 +28,7 @@ import os
 import pickle
 import signal
 import sys
+import zlib
 from time import perf_counter
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -248,6 +249,13 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
     return sorted(pairs, key=lambda pair: pair["joint_distance"])
 
 
+def pair_seed(base: int, pair: Dict[str, Any], round_index: int) -> int:
+    """The seed of a pair's search in a round, from the base seed and the pair's two postures: the same whatever was
+    searched before it."""
+    ends = np.round(np.concatenate([pair["start"]["conf"], pair["goal"]]) / SAME_POSTURE).astype(np.int64)
+    return int(np.random.SeedSequence([base, round_index, zlib.crc32(ends.tobytes())]).generate_state(1)[0] >> 1)
+
+
 class _Child:
     """A call running in a forked copy of this process: its planner, worlds and caches as they are at the fork.
 
@@ -414,12 +422,15 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         class_order (Optional[Sequence[str]]): the classes of loading poses, most wanted first; a class left out
             is not used. None: no preference, all classes as one.
         grid_step_m (float): spacing of the class grid's midpoints, metres; 0 for no grid.
-        random_seed (Optional[int]): makes the searches' seeds; None draws new ones every run.
+        random_seed (Optional[int]): with a pair's two postures and the round, makes its search's seed
+            (:func:`pair_seed`); None draws a new one every run.
         log (Callable[[str], None]): gets a line per step.
         processes (int): a round's next pairs searched at a time, the best here and each other in a forked copy
             of this process; their results count in rank order, as if searched one after the other, and a class's
             time is charged with every search's own. The drive in's searches for the next poses run ahead the same
-            way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other.
+            way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other. The
+            searches get the same seeds as with 1, but their time limits are wall clock: processes side by side
+            share the machine, so a search can still end otherwise.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
@@ -445,7 +456,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         with floor_added(planner, strict_state) as state:
             confs, info = _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf,
                                       Verdicts(goal_accept), Verdicts(start_accept), float(max_time), pair_times,
-                                      class_order, grid_step_m, np.random.default_rng(random_seed), log,
+                                      class_order, grid_step_m,
+                                      int(np.random.default_rng(random_seed).integers(2 ** 31)), log,
                                       search_options, max(1, int(processes)), ahead)
     finally:
         for child in ahead.values():
@@ -463,7 +475,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
 
 
 def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf, goal_verdict: Verdicts,
-                start_verdict: Verdicts, max_time: float, pair_times, class_order, grid_step_m: float, rng, log,
+                start_verdict: Verdicts, max_time: float, pair_times, class_order, grid_step_m: float, seed: int, log,
                 search_options: Dict[str, Any], processes: int,
                 ahead: Dict[Any, _Child]) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
     """:func:`plan_carry` in the strict state with the floor; the record's reasons and total time are added there.
@@ -613,11 +625,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                                 - (goal_verdict.seconds + start_verdict.seconds - asked_before))
         return confs, found, marks
 
-    def search_together(batch: List[Dict[str, Any]], limits: List[float]):
+    def search_together(batch: List[Dict[str, Any]], limits: List[float], seeds: List[int]):
         """The searches of some pairs at the same time, the first here and each other in a forked child; yields per
         pair, in order, its :func:`search` result and how long it took, a child's timings and answers taken over.
         Stopping early ends the children still running."""
-        seeds = [int(rng.integers(2 ** 31)) for _ in batch]
         drive_ahead([])  # the processes are the searches' now
 
         def in_child(pair, limit, seed):
@@ -745,7 +756,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                         batch.append(pair)
                         limits.append(min(float(limit), left - sum(limits)))
                 began, took_all = perf_counter(), 0.0
-                results = search_together(batch, limits) if batch else iter(())
+                results = (search_together(batch, limits, [pair_seed(seed, pair, done) for pair in batch]) if batch
+                           else iter(()))
                 for pair, ((confs, found, marks), took) in zip(batch, results):
                     # The steps after a found path come on top of the class's search time, also when they fail it.
                     took_all += took - marks["post_s"]

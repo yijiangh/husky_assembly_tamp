@@ -175,6 +175,7 @@ class Carry:
         refuse_start, refuse_goal: labels whose loading posture, or whose path's end, is refused.
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label).
+        seeds_file: when set, each search adds a line "label seed" to this file.
     """
 
     def __init__(self, monkeypatch, tiers=None):
@@ -185,6 +186,7 @@ class Carry:
         # Labels the drive in refuses for lack of time, and those of them it takes when asked again.
         self.late, self.late_passes, self.refused, self.time_limit = set(), set(), [], 8.0
         self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
+        self.seeds_file = None
         self.now = 0.0
         monkeypatch.setattr(carry_search, "perf_counter", lambda: self.now)
         monkeypatch.setattr(carry_search, "strict_carry_state", lambda state: (state, [("bar", "mate")]))
@@ -228,6 +230,9 @@ class Carry:
                               **options)
         label = self.label_of(start_conf)
         self.searched.append((label, max_time))
+        if self.seeds_file is not None:  # a file, so the searches in forked children are kept too
+            with open(self.seeds_file, "a") as out:
+                out.write(f"{label} {options['random_seed']}\n")
         assert options["goal_turns_free"] and not options["floor"] and not options["strict_contacts"]
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
@@ -367,6 +372,29 @@ def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(
         assert one == other
     assert (in_turn[0] is None) == (side_by_side[0] is None)
     assert in_turn[0] is None or np.allclose(in_turn[0], side_by_side[0])
+
+
+def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_in_turn(monkeypatch, tmp_path):
+    # Three postures of loading pose 1: "y"'s path is found and "y" cannot drive in, which drops "z"; side by side,
+    # "z" was searched already, as if not searched.
+    listed = [start("x", pose=1), start("y", pose=1), start("z", pose=1), start("w", pose=2)]
+
+    def seeds(processes: int) -> dict:
+        carry = Carry(monkeypatch, {"listed": listed})
+        carry.connects, carry.refuse_start = {"y": 3.0, "w": 3.0}, {"y"}
+        carry.seeds_file = tmp_path / f"seeds_{processes}"
+        confs, info = carry.plan(processes=processes, random_seed=5)
+        assert info["carry_search"]["start"]["label"] == "w"
+        out = {}  # per label, the seeds its searches were handed, in order
+        for line in carry.seeds_file.read_text().split("\n")[:-1]:
+            label, seed = line.split()
+            out.setdefault(label, []).append(int(seed))
+        return out
+
+    in_turn, side_by_side = seeds(1), seeds(3)
+    assert sorted(in_turn) == ["w", "x", "y"] and sorted(side_by_side) == ["w", "x", "y", "z"]
+    assert all(side_by_side[label] == got for label, got in in_turn.items())
+    assert len({got[0] for got in side_by_side.values()}) == 4
 
 
 def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_processes(monkeypatch):

@@ -493,6 +493,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
     wall = perf_counter()
     search_options.setdefault("dense_check_step_deg", 0.1)
     search_options.setdefault("smooth_max_rows", SMOOTH_ROWS)
+    search_options.setdefault("smooth_max_time", None)  # the rows (and draws) end it, the same on any machine
     strict_state, removed = strict_carry_state(start_state)
     ahead: Dict[Any, _Child] = {}
     try:

@@ -82,6 +82,18 @@ def test_the_smoothing_ends_once_it_has_checked_its_limit_of_rows(monkeypatch):
     assert several > 1 and len(attempts) == 1 and attempts[0] > 1
 
 
+def test_the_smoothing_without_a_time_limit_ends_after_its_draws_when_no_row_gets_checked(monkeypatch):
+    # * Every re-solve fails before a row is checked (IK, say): the rows never reach their limit, the draws end it.
+    poses = [((0.1 * index, 0.2 * (index % 2), 1.0), START[1]) for index in range(5)]
+    attempts = []
+    monkeypatch.setattr(smooth, "reconstruct_joint_path_for_pose_path",
+                        lambda **kwargs: attempts.append(1) or (None, "ik_failed"))
+    smooth.smooth_dual_arm_pose_path(poses, [np.zeros(12)] * 5, scene={}, joint_collision_fn=lambda conf: False,
+                                     position_res=0.01, rotation_res=0.025, max_smooth_iterations=30,
+                                     max_time=None, max_rows=250, random_seed=0)
+    assert 0 < len(attempts) <= 30
+
+
 def test_the_plain_pose_distance_ignores_the_sign():
     as_arrays = lambda pose: (np.asarray(pose[0]), pose[1])  # noqa: E731
     plain = core.pose_distance(as_arrays(START), as_arrays(TURNED), "plain", [])

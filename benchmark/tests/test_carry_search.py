@@ -235,6 +235,8 @@ class Carry:
             with open(self.seeds_file, "a") as out:
                 out.write(f"{label} {options['random_seed']}\n")
         assert options["goal_turns_free"] and not options["floor"] and not options["strict_contacts"]
+        # The smoothing is ended by its rows, not by the clock: the same on any machine.
+        assert options["smooth_max_time"] is None and options["smooth_max_rows"] == carry_search.SMOOTH_ROWS
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
             return None, {"failure_reason": "max_time"}

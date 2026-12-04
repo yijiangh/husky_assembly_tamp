@@ -1233,7 +1233,7 @@ def plan_constrained_dual_arm(
     use_birrt: bool = True,
     enable_smoothing: bool = True,
     smooth_max_iterations: int = 100,
-    smooth_max_time: float = 10.0,
+    smooth_max_time: Optional[float] = 10.0,
     smooth_max_rows: Optional[int] = None,
     joint_continuity_threshold_rad: Optional[float] = None,
     random_seed: Optional[int] = None,
@@ -1275,7 +1275,7 @@ def plan_constrained_dual_arm(
       (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
     - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
-      unlike ``smooth_max_time``, the same on any machine.
+      unlike ``smooth_max_time`` (None = no limit), the same on any machine.
 
     compas_fab's check judges the found path (``info["final_check"]``) and the rows of the finished one
     (``info["post_check"]``). When those collide, the found path comes back, split and dense checked as the dense
@@ -2044,7 +2044,7 @@ def _plan_constrained_dual_arm_on_roadmap(
     max_time: float,
     enable_smoothing: bool,
     smooth_max_iterations: int,
-    smooth_max_time: float,
+    smooth_max_time: Optional[float],
     joint_continuity_threshold_rad: Optional[float],
     random_seed: Optional[int],
     feature_points,
@@ -2079,7 +2079,7 @@ def _plan_constrained_dual_arm_on_roadmap(
         max_time (float): only recorded; the roadmap plan is not time-limited.
         enable_smoothing (bool): shortcut-smooth the path afterwards.
         smooth_max_iterations (int): smoothing budget.
-        smooth_max_time (float): smoothing budget (s).
+        smooth_max_time (Optional[float]): smoothing budget (s); None: no limit.
         joint_continuity_threshold_rad (Optional[float]): gate for the smoothing re-solves.
         random_seed (Optional[int]): seed of the smoothing.
         feature_points: bar feature points for the smoothing metric.

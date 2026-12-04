@@ -34,7 +34,7 @@ def smooth_dual_arm_pose_path(
     joint_continuity_threshold_rad: Optional[float] = None,
     use_angle_normalization: bool = DEFAULT_USE_ANGLE_NORMALIZATION,
     max_smooth_iterations: int = 100,
-    max_time: float = 10.0,
+    max_time: Optional[float] = 10.0,
     max_rows: Optional[int] = None,
     min_cost_improvement: float = 0.0,
     inflection_tolerance: float = 1e-3,
@@ -44,7 +44,8 @@ def smooth_dual_arm_pose_path(
     """Shorten a held bar's path by straight shortcuts between its corners, the joints solved again along each.
 
     Ends after ``max_smooth_iterations`` draws, ``max_time`` seconds, or once ``max_rows`` rows were solved again and
-    checked for collision (None: no such limit): the one limit that does not depend on how fast the machine is.
+    checked for collision (None: no such limit, for either): the draws and the rows do not depend on how fast the
+    machine is.
     """
     feature_points = list(feature_points) if feature_points is not None else get_bar_feature_points()
     checked = [0]
@@ -61,7 +62,7 @@ def smooth_dual_arm_pose_path(
         raise ValueError("Pose and joint path lengths must match for smoothing.")
 
     current_cost = _pose_path_cost(current_poses, dist_metric, feature_points)
-    if len(current_poses) < 3 or max_smooth_iterations <= 0 or max_time <= 0.0:
+    if len(current_poses) < 3 or max_smooth_iterations <= 0 or (max_time is not None and max_time <= 0.0):
         return current_poses, current_confs
 
     rng = np.random.default_rng(random_seed)
@@ -70,7 +71,8 @@ def smooth_dual_arm_pose_path(
     # The shortcuts tried on the path as it is now that did not hold: drawn again, they would fail the same way.
     failed = set()
     for _ in range(max_smooth_iterations):
-        if (time.perf_counter() - start_time) >= max_time or (max_rows is not None and checked[0] >= max_rows):
+        if ((max_time is not None and time.perf_counter() - start_time >= max_time)
+                or (max_rows is not None and checked[0] >= max_rows)):
             break
         if len(inflection_indices) < 3:
             break

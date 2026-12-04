@@ -355,6 +355,7 @@ class Verdicts:
         self.accept, self.seconds, self.refused = accept, 0.0, []
         self._known: Dict[Tuple[int, ...], str] = {}
         self._timed_out: set = set()
+        self._theirs: set = set()  # refusals taken over from forked children, not asked here
 
     @staticmethod
     def _key(conf12: Sequence[float]) -> Tuple[int, ...]:
@@ -368,6 +369,7 @@ class Verdicts:
         """Keep an answer; a refusal with whether it was for lack of time."""
         self._known[key] = reason
         self._timed_out.discard(key)
+        self._theirs.discard(key)
         if reason:
             latest = (getattr(self.accept, "refused", None) or [{}])[-1]
             timed_out = bool(latest.get("timed_out")) and latest.get("reason") == reason
@@ -391,26 +393,25 @@ class Verdicts:
         return self.seconds, dict(self._known), set(self._timed_out), list(self.refused)
 
     def take_over(self, before: Tuple[float, Dict, set, List], after: Tuple[float, Dict, set, List]) -> None:
-        """Add what a forked child learned between two of its :meth:`learned`: its answers and the time they took."""
+        """Add what a forked child learned between two of its :meth:`learned`: the time it took and its refusals of
+        postures not answered here. Its acceptances are left out, as what the caller's say worked out for them (a
+        drive path) stayed in the child."""
         self.seconds += after[0] - before[0]
         for key, reason in after[1].items():
-            if key not in before[1]:
+            if reason and key not in self._known:
                 self._known[key] = reason
-                (self._timed_out.add if key in after[2] else self._timed_out.discard)(key)
+                self._theirs.add(key)
+                if key in after[2]:
+                    self._timed_out.add(key)
         self.refused.extend(after[3][len(before[3]):])
 
-    def tell(self, conf12: Sequence[float], before: Tuple[float, Dict, set, List]) -> str:
-        """Ask the caller's say again about a posture a child got taken, so the caller holds what it worked out for
-        it, unless it was asked here before the child started (``before``, its :meth:`learned`); the answer here is
-        kept and returned: "" when taken, else why not."""
+    def tell(self, conf12: Sequence[float]) -> str:
+        """Ask the caller's say about an end of a carry a child found, unless it answered it here already, so it
+        holds what it works out for it; "" when taken, else why not."""
         key = self._key(conf12)
-        if self.accept is None or key in before[1]:
-            return self._known.get(key, "")
-        started = perf_counter()
-        reason = str(self.accept(np.asarray(conf12, dtype=float)) or "")
-        self.seconds += perf_counter() - started
-        self._note(key, conf12, reason)
-        return reason
+        if key in self._theirs:
+            del self._known[key]
+        return self(conf12)
 
     def __call__(self, conf12: Sequence[float]) -> str:
         """"" when the posture is taken (or there is nobody to ask), else why not."""
@@ -708,9 +709,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                     # The carry's two ends, asked here too: the caller's checks keep what they found for them, and a
                     # refusal here refuses the path as it would have in the child.
                     confs, found, marks = result
-                    for verdict, end, which, known in ((goal_verdict, confs[-1], "goal", before[0]),
-                                                       (start_verdict, confs[0], "start", before[1])):
-                        why_not = verdict.tell(end, known)
+                    for verdict, end, which in ((goal_verdict, confs[-1], "goal"), (start_verdict, confs[0], "start")):
+                        why_not = verdict.tell(end)
                         if why_not:
                             result = (None, {**found, "failure_reason": "path_refused", "refused": why_not},
                                       {**marks, "refused": which})

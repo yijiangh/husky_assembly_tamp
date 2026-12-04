@@ -7,6 +7,7 @@ the pairing uses the real IK labels. Run with::
 """
 from __future__ import annotations
 
+import copy
 import inspect
 import os
 import time
@@ -159,6 +160,27 @@ def test_a_refusal_for_lack_of_time_is_kept_apart_and_can_be_asked_again_with_mo
     assert verdicts.again(proven, 3.0) == "in collision at the goal" and drive.again == []
     assert verdicts.again(late, 3.0) == "" and drive.again == [24.0]
     assert verdicts(late) == "" and not verdicts.timed_out(late)
+
+
+def test_a_posture_a_forked_child_took_is_asked_here_and_an_answer_here_stays():
+    asked = []
+    parent = carry_search.Verdicts(lambda conf: asked.append(float(conf[0])) or ("too low" if conf[0] < 0.0 else ""))
+    took, also_took, refused, refused_here = 0.3 * np.ones(12), 0.6 * np.ones(12), -2.0 * np.ones(12), -np.ones(12)
+    before = parent.learned()
+    # A forked child whose own drive in takes what the parent's refuses; the parent asks about one posture meanwhile.
+    child = copy.deepcopy(parent)
+    child.accept = lambda conf: "" if conf[0] > -1.5 else "the child's: too low"
+    assert [child(took), child(also_took), child(refused), child(refused_here)] == ["", "", "the child's: too low", ""]
+    assert parent(refused_here) == "too low" and asked == [-1.0]
+    parent.take_over(before, child.learned())
+    # The child's refusal is kept; its acceptances are asked here, as their drive paths stayed in the child; the
+    # parent's own refusal stays.
+    assert parent(refused) == "the child's: too low" and asked == [-1.0]
+    assert parent(took) == "" and asked == [-1.0, 0.3]
+    assert parent.tell(also_took) == "" and asked == [-1.0, 0.3, 0.6]
+    assert parent.tell(refused_here) == "too low" and parent.tell(took) == "" and asked == [-1.0, 0.3, 0.6]
+    # A carry another child found from a posture this child refused is asked here.
+    assert parent.tell(refused) == "too low" and asked == [-1.0, 0.3, 0.6, -2.0]
 
 
 # -----------------------------------------------------------------------------

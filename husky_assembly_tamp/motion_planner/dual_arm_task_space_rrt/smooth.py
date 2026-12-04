@@ -53,6 +53,8 @@ def smooth_dual_arm_pose_path(
     rng = np.random.default_rng(random_seed)
     start_time = time.perf_counter()
     inflection_indices = _pose_path_inflection_indices(current_poses, feature_points, inflection_tolerance)
+    # The shortcuts tried on the path as it is now that did not hold: drawn again, they would fail the same way.
+    failed = set()
     for _ in range(max_smooth_iterations):
         if (time.perf_counter() - start_time) >= max_time:
             break
@@ -63,6 +65,9 @@ def smooth_dual_arm_pose_path(
         jj = int(rng.integers(ii + 2, len(inflection_indices)))
         i = int(inflection_indices[ii])
         j = int(inflection_indices[jj])
+        if (i, j) in failed:
+            continue
+        failed.add((i, j))
         shortcut = interpolate_bar_poses(current_poses[i], current_poses[j], position_res, rotation_res)
         candidate_poses = list(current_poses[:i]) + shortcut + list(current_poses[j + 1 :])
         new_cost = _pose_path_cost(candidate_poses, dist_metric, feature_points)
@@ -92,6 +97,7 @@ def smooth_dual_arm_pose_path(
         current_confs = candidate_confs
         current_cost = new_cost
         inflection_indices = _pose_path_inflection_indices(current_poses, feature_points, inflection_tolerance)
+        failed.clear()
 
     return current_poses, current_confs
 

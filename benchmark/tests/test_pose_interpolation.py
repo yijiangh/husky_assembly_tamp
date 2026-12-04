@@ -53,6 +53,15 @@ def test_the_shortcut_of_the_smoothing_takes_the_short_arc(monkeypatch):
     assert len(out) == 5
 
 
+def test_the_smoothing_tries_a_shortcut_that_did_not_hold_once_while_the_path_stays_as_it_is():
+    # * The one shortcut (0 -> 2) collides: of twenty draws only the first checks it, and the path comes back.
+    poses, checked = [START, ((0.0, 0.2, 1.0), START[1]), FLIPPED], []
+    out, _confs = smooth.smooth_dual_arm_pose_path(
+        poses, None, scene={}, position_res=0.01, rotation_res=0.025, max_smooth_iterations=20, random_seed=0,
+        pose_collision_fn=lambda pose: checked.append(pose) or True)
+    assert out == poses and len(checked) == 1
+
+
 def test_the_plain_pose_distance_ignores_the_sign():
     as_arrays = lambda pose: (np.asarray(pose[0]), pose[1])  # noqa: E731
     plain = core.pose_distance(as_arrays(START), as_arrays(TURNED), "plain", [])

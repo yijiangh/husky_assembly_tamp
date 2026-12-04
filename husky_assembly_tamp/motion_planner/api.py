@@ -1260,10 +1260,11 @@ def plan_constrained_dual_arm(
     accept_found: Optional[Callable[[List[np.ndarray]], str]] = None,
     dense_check_step_deg: float = 0.0,
     sample_fn: Optional[Callable[[np.random.Generator], Any]] = None,
+    goal_tree: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """Constrained dual-arm SE(3) RRT with a rigid bar grasp.
 
-    Four options of the search backend, used by ``carry_search.plan_carry``:
+    Options of the search backend, used by ``carry_search.plan_carry``:
 
     - ``goal_turns_free`` (None = only for a goal given as poses): a path to ``goal_conf`` may also end on that
       posture with joints whole turns away.
@@ -1274,6 +1275,8 @@ def plan_constrained_dual_arm(
       waypoints, as the roadmap backend does: the latest step's path that passes is returned
       (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
+    - ``goal_tree`` is an earlier search's goal tree to the same goal pose (``info["profile"]["tree_b"]``), which
+      this search's goal tree grows on from (``core.plan_pose_birrt``).
     - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
       unlike ``smooth_max_time`` (None = no limit), the same on any machine.
 
@@ -1806,6 +1809,7 @@ def plan_constrained_dual_arm(
             debug_tree_out=planner_profile,
             recorder=SearchRecorder() if record_search else None,
             sample_fn=sample_fn,
+            goal_tree=goal_tree,
         )
         info["profile"] = planner_profile
         info["path_poses"] = path_poses

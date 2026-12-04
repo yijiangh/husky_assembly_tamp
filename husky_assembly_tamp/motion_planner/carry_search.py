@@ -16,8 +16,9 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?). A refused end takes its goal posture out, on any whole turns; from then on a goal
-   posture is asked about before the first search to it (about a second each, so not before). A goal posture
-   the search's goal tree does not grow from (``STUCK_NODES``) gets no more searches either.
+   posture is asked about before the first search to it (about a second each, so not before). A goal posture in
+   a pocket has its goal tree grown out by local walks, search after search on the same tree; one whose tree is
+   not out after ``POCKET_WALKS`` of them gets no more searches either.
 
 A class's searches go in rounds (``PAIR_TIMES``, ``PAIRS_PER_ROUND``): many pairs briefly, then the best few for
 longer, so the wanted class has its long searches too before the next class is tried. The steps after the search
@@ -86,11 +87,9 @@ DRIVE_GIVE_UP = 8
 #: Loading poses refused for lack of time that are asked again, and with how many times the time limit, before a
 #: class is given up for its drive in.
 DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
-#: A search's goal tree is stuck when it has fewer than ``STUCK_NODES`` nodes after ``STUCK_STEPS`` steps or more: it
-#: is grown first while it is the smaller tree, so the start tree hardly grows either. After ``STUCK_SEARCHES`` such
-#: searches no more go to that goal posture; after one, the next is short. In process 261120_ a search of a class
-#: that gave a carry had 90 nodes or more by then; those of the one bar this stops (B43) 7 to 29.
-STUCK_NODES, STUCK_STEPS, STUCK_SEARCHES = 30, 500, 2
+#: Local walks of the searches to a goal posture, all together, after which a goal tree still in its pocket
+#: (``core.grow_locally``) is given up: no more searches go to that goal posture.
+POCKET_WALKS = 3000
 #: Rolls about the bar's axis every listed loading pose is offered with, degrees (``carry.ROLL_STEP_DEG`` apart).
 ROLLS_DEG = tuple(np.arange(-180.0, 180.0, ROLL_STEP_DEG))
 #: Joints closer than this, radians, are the same posture to ``goal_accept`` and ``start_accept``.
@@ -502,8 +501,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
         (searches whose forked copy gave no answer), ``goal_postures_refused`` and ``pairs_left_out`` (the goal
         postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended before
-        every pair had its rounds: "the goal tree did not grow"), seconds and ``outcome``: ``carry`` or a key of
-        ``OUTCOMES``), ``picked_because``,
+        every pair had its rounds: "the goal tree did not leave its pocket"), seconds and ``outcome``: ``carry`` or
+        a key of ``OUTCOMES``), ``picked_because``,
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
@@ -572,12 +571,15 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     pairable = on_a_goals_solutions(goals, model.home_conf12, model.limits)
     # Per goal posture the follow-on check was asked about (its index in ``goals``): "" when taken, else why not.
     ends: Dict[int, str] = {}
-    # Per goal posture: the searches to it whose goal tree was stuck.
-    stuck: Dict[int, int] = {}
+    # Per goal posture whose goal tree was grown locally: ``tree`` (the next search to it grows on from it),
+    # ``walks`` (local walks so far), ``reach_m`` and ``out`` (whether it left its pocket).
+    grown: Dict[int, Dict[str, Any]] = {}
 
     def closed(pair: Dict[str, Any]) -> bool:
-        """Whether no search goes to the pair's goal posture any more: it was refused, or the goal tree is stuck."""
-        return bool(ends.get(pair["goal_posture"])) or stuck.get(pair["goal_posture"], 0) >= STUCK_SEARCHES
+        """Whether no search goes to the pair's goal posture any more: it was refused, or its goal tree did not
+        leave its pocket."""
+        pocket = grown.get(pair["goal_posture"], {"out": True})
+        return bool(ends.get(pair["goal_posture"])) or (not pocket["out"] and pocket["walks"] >= POCKET_WALKS)
 
     def follows(pair: Dict[str, Any]) -> bool:
         """Whether a search may go to the pair's goal posture: not to a closed one. Once the follow-on check has
@@ -703,6 +705,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         confs, found = api.plan_constrained_dual_arm(
             planner, api._state_with_conf12(state, pair["start"]["conf"], names), active_bar_id=active_bar_id,
             goal_conf=pair["goal"], goal_turns_free=True, accept_found=accept, floor=False, strict_contacts=False,
+            goal_tree=grown.get(pair["goal_posture"], {}).get("tree"),
             **{"max_time": limit, "max_attempts": 1, "max_iterations": SEARCH_ITERATIONS,
                "random_seed": seed, **search_options})
         done = perf_counter()
@@ -798,6 +801,17 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             tried["searches"] += 1
             what = {key: start[key] for key in ("carry", "label", "source", "tier")}
             reason = str(found.get("failure_reason") or "")
+            local = (found.get("profile") or {}).get("local_growth")
+            if local:
+                # The goal tree was grown locally: the next search to this goal posture grows on from the farthest.
+                index = pair["goal_posture"]
+                pocket = grown.setdefault(index, {"walks": 0, "reach_m": -1.0, "out": False})
+                pocket["walks"] += local["walks"]
+                if local["reach_m"] > pocket["reach_m"]:
+                    pocket.update(tree=found["profile"]["tree_b"], reach_m=local["reach_m"], out=local["out"])
+                if closed(pair) and not ends.get(index):
+                    log(f"[carry] goal posture {index}: the goal tree did not leave its pocket in {pocket['walks']} "
+                        f"local walks (it got {pocket['reach_m']:.2f} m far), no more searches go to it")
             if "found" in marks:
                 record["routes_found"] += 1
                 tried["routes_found"] += 1
@@ -825,15 +839,6 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 log(f"[carry] a path from {start['label']} failed after the search: {reason}")
             elif reason in ("start_in_collision", "goal_in_collision", "search_path_collision"):
                 pair["dropped"] = True  # compas_fab's check disagrees with the fast one here: not searched again
-            else:
-                profile = found.get("profile") or {}
-                grown = len((profile.get("tree_goal") or {}).get("points", ()))
-                if profile.get("iterations", 0) >= STUCK_STEPS and grown < STUCK_NODES:
-                    index = pair["goal_posture"]
-                    stuck[index] = stuck.get(index, 0) + 1
-                    if stuck[index] == STUCK_SEARCHES:
-                        log(f"[carry] goal posture {index}: the goal tree did not grow in {STUCK_SEARCHES} searches "
-                            f"({grown} nodes after {profile['iterations']} steps), no more go to it")
             return None
 
         done = 0
@@ -867,9 +872,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                     # Not one whose loading pose or goal posture was refused since the round's list was made.
                     if not pair.get("dropped") and follows(pair):
                         batch.append(pair)
-                        # To a goal posture whose tree was stuck before, a short search shows whether it is again.
-                        short = pair_times[0] if stuck.get(pair["goal_posture"]) else limit
-                        limits.append(min(float(short), left - sum(limits)))
+                        limits.append(min(float(limit), left - sum(limits)))
                 clock["until"] += goal_verdict.seconds - asked  # asking is not on the class's search time
                 began, took_all = perf_counter(), 0.0
                 results = (search_together(batch, limits, [pair_seed(seed, pair, done) for pair in batch]) if batch
@@ -923,7 +926,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         tried["pairs_left_out"] = sum(1 for pair in classes[name]["every"] if ends.get(pair["goal_posture"]))
         if tried["pairs"] and all(closed(pair) for pair in classes[name]["every"]) and (
                 tried["pairs_left_out"] < tried["pairs"]):
-            tried["stopped"] = "the goal tree did not grow"
+            tried["stopped"] = "the goal tree did not leave its pocket"
         tried["outcome"] = ("no_loading_posture" if not tried["start_postures"] else
                             "no_goal_match" if not tried["pairs"] else
                             "goals_refused" if tried["pairs_left_out"] == tried["pairs"] and not tried["searches"]

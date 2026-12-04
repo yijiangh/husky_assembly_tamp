@@ -188,6 +188,10 @@ def test_a_posture_a_forked_child_took_is_asked_here_and_an_answer_here_stays():
 # -----------------------------------------------------------------------------
 
 
+#: Local walks of one search to a goal posture in a pocket (``Carry.stuck``): two searches use up ``POCKET_WALKS``.
+STUCK_WALKS_A_SEARCH = carry_search.POCKET_WALKS // 2
+
+
 class Carry:
     """``plan_carry`` with stand-ins for the scene, the postures and the search; what was searched and asked is kept.
 
@@ -197,7 +201,9 @@ class Carry:
         connects: label of a loading posture -> the time limit from which its search finds a path.
         refuse_start: labels whose loading posture is refused; refuse_goal: indices of the goal postures refused,
             as a path's end and when asked about before a search.
-        stuck: indices of the goal postures no search connects to, its goal tree left with a few nodes.
+        stuck: indices of the goal postures no search connects to: each search grows its goal tree by
+            ``STUCK_WALKS_A_SEARCH`` local walks and leaves it in its pocket. ``trees``: per search, the goal
+            tree it was handed.
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
             ("goal posture", index) for one asked about before a search.
@@ -208,7 +214,7 @@ class Carry:
         self.tiers = {"grid": [], **(tiers if tiers is not None else {"listed": [start("a"), start("b", pose=1)]})}
         self.goals, self.branch_pairs = [POSTURE + 0.1], 4
         self.connects, self.refuse_start, self.refuse_goal, self.post_fails = {}, set(), set(), set()
-        self.drive_length, self.stuck = {}, set()
+        self.drive_length, self.stuck, self.trees = {}, set(), []
         # Labels the drive in refuses for lack of time, and those of them it takes when asked again.
         self.late, self.late_passes, self.refused, self.time_limit = set(), set(), [], 8.0
         self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
@@ -264,14 +270,15 @@ class Carry:
         assert options["smooth_max_time"] is None and options["smooth_max_rows"] == carry_search.SMOOTH_ROWS
         posture = int(np.argmin([np.abs((np.asarray(goal_conf) - goal + np.pi) % TURN - np.pi).max()
                                  for goal in self.goals]))
+        self.trees.append(options["goal_tree"])
         if posture in self.stuck:
             self.now += max_time
-            return None, {"failure_reason": "max_time", "profile": {
-                "iterations": carry_search.STUCK_STEPS, "tree_goal": {"points": [[0.0, 0.0, 0.0]] * 9}}}
+            walks = STUCK_WALKS_A_SEARCH + (options["goal_tree"] or {"walks": 0})["walks"]
+            return None, {"failure_reason": "max_time", "profile": {"tree_b": {"walks": walks}, "local_growth": {
+                "walks": STUCK_WALKS_A_SEARCH, "nodes": 9, "reach_m": 1e-4 * walks, "out": False}}}
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
-            return None, {"failure_reason": "max_time", "profile": {
-                "iterations": carry_search.STUCK_STEPS, "tree_goal": {"points": [[0.0, 0.0, 0.0]] * 90}}}
+            return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
         self.now += 1.0
         # Each loading posture's path ends on joints of its own (other whole turns, say).
         goal_conf = np.asarray(goal_conf) + 1e-5 * sum(map(ord, label))
@@ -711,13 +718,15 @@ def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_
             in info["carry_search"]["why"])
 
 
-def test_a_goal_posture_the_goal_tree_does_not_grow_from_gets_no_more_searches(monkeypatch):
+def test_a_goal_posture_whose_goal_tree_does_not_leave_its_pocket_gets_no_more_searches(monkeypatch):
     listed = [start("a"), start("b", pose=1), start("c", pose=2)]
     carry = Carry(monkeypatch, {"listed": listed})
     carry.goals, carry.stuck, carry.connects = [POSTURE + 0.1, POSTURE + 0.12], {0}, {"c": 3.0}
     confs, info = carry.plan()
-    # Two searches to the nearer goal posture leave its tree stuck: "c" is searched to the other one only.
+    # Two searches to the nearer goal posture use up its local walks: "c" is searched to the other one only.
     assert confs is not None and carry.searched == [(label, 3.0) for label in "ababc"]
+    # Each search to a goal posture grows on from the tree the one before it left; the other posture has none.
+    assert carry.trees == [None, {"walks": STUCK_WALKS_A_SEARCH}, None, None, None]
     # Every goal posture stuck: the class's searches stop, and the next class has none.
     carry = Carry(monkeypatch, {"listed": [start(label, pose, carry="vertical") for pose, label in enumerate("abc")]
                                 + [start("d", pose=3, carry="back")]})
@@ -726,15 +735,11 @@ def test_a_goal_posture_the_goal_tree_does_not_grow_from_gets_no_more_searches(m
     assert confs is None and carry.searched == [("a", 3.0), ("b", 3.0)]
     assert info["failure_reason"] == "carry_no_route"
     classes = info["carry_search"]["classes"]
-    assert classes["vertical"]["stopped"] == classes["back"]["stopped"] == "the goal tree did not grow"
+    stopped = "the goal tree did not leave its pocket"
+    assert classes["vertical"]["stopped"] == classes["back"]["stopped"] == stopped
     why = info["carry_search"]["why"]
-    assert "vertical: no search connected: 2 search(es) in 6 s, searches stopped: the goal tree did not grow" in why
-    assert "back: no search connected: 0 search(es) in 0 s, searches stopped: the goal tree did not grow" in why
-    # The second search to a goal posture whose tree was stuck is a short one, whatever the round.
-    carry = Carry(monkeypatch, {"listed": [start("a")]})
-    carry.stuck = {0}
-    carry.plan()
-    assert carry.searched == [("a", 3.0), ("a", 3.0)]
+    assert f"vertical: no search connected: 2 search(es) in 6 s, searches stopped: {stopped}" in why
+    assert f"back: no search connected: 0 search(es) in 0 s, searches stopped: {stopped}" in why
 
 
 def test_a_pair_whose_found_path_compas_fab_refuses_is_not_searched_again(monkeypatch):

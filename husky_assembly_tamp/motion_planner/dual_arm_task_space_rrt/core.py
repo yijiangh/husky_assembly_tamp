@@ -3620,6 +3620,106 @@ def plan_pose_rrt(
 #: A search to pinned goal joints stops when its paths arrived this often on the goal's posture with the same joints
 #: whole turns away. A rule of thumb, not proven: by then more searching is unlikely to arrive on the goal's own turns.
 GOAL_WHOLE_TURN_MISSES = 3
+#: A tree is stuck when this many of its walks in a row added no node. The other tree then takes every second step,
+#: and a stuck goal tree is first grown by local walks (:func:`grow_locally`), once per search.
+STUCK_WALKS = 30
+#: Rows of one local walk, how far a tree must get from its root to be out of a pocket (the travel of the bar's
+#: corners, root mean square, metres) and the local walks after which it is given up as closed in.
+LOCAL_STEPS, LOCAL_REACH_M, LOCAL_WALKS = 12, 0.35, 3000
+
+
+def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, rotation_res: float) -> PoseLike:
+    """A bar pose ``LOCAL_STEPS`` rows from ``pose``: shifted any way, or turned about a point on the bar's axis.
+
+    Args:
+        rng (np.random.Generator): the random source.
+        pose (PoseLike): the bar pose to move from, ``((x, y, z), (qx, qy, qz, qw))``.
+        position_res (float): the search's position step, metres.
+        rotation_res (float): the search's rotation step, radians.
+
+    Returns:
+        PoseLike: the pose to walk to.
+    """
+    direction = rng.normal(size=3)
+    direction /= np.linalg.norm(direction)
+    if rng.random() < 0.4:
+        return pp.multiply((tuple(LOCAL_STEPS * position_res * direction), (0.0, 0.0, 0.0, 1.0)), pose)
+    # Half the turns are about the bar's centre, the others about a point up to 0.45 bar lengths along it.
+    along = rng.uniform(-0.45, 0.45) * BAR_LENGTH if rng.random() < 0.5 else 0.0
+    centre = np.asarray(pp.multiply(pose, ((0.0, 0.0, along), (0.0, 0.0, 0.0, 1.0)))[0], dtype=float)
+    half = 0.5 * LOCAL_STEPS * rotation_res
+    turn = (tuple(np.zeros(3)), tuple(np.sin(half) * direction) + (float(np.cos(half)),))
+    # The turn about the world point ``centre``: there, turn, back.
+    return pp.multiply((tuple(centre), (0.0, 0.0, 0.0, 1.0)), turn, (tuple(-centre), (0.0, 0.0, 0.0, 1.0)), pose)
+
+
+def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
+                 walk: Callable[[TreeNode, PoseLike], Any], feature_points: Sequence[np.ndarray],
+                 position_res: float, rotation_res: float, deadline: Optional[float] = None) -> Dict[str, Any]:
+    """Grow a tree out of a pocket by short walks to nearby poses from its own nodes, the far ones half the time.
+
+    Ends when a node is ``LOCAL_REACH_M`` from the root, after ``LOCAL_WALKS`` walks, or at ``deadline``.
+
+    Args:
+        nodes (List[TreeNode]): the tree, root first; ``walk`` adds to it.
+        rng (np.random.Generator): the random source.
+        walk (Callable[[TreeNode, PoseLike], Any]): walks the tree from a node toward a pose
+            (:func:`extend_toward` with the search's settings).
+        feature_points (Sequence[np.ndarray]): the bar's corners, in the bar frame.
+        position_res (float): the search's position step, metres.
+        rotation_res (float): the search's rotation step, radians.
+        deadline (Optional[float]): ``time.time()`` to stop at; None for no time limit.
+
+    Returns:
+        Dict[str, Any]: ``walks``, ``nodes`` (added), ``reach_m`` (the farthest node's distance from the root) and
+        ``out`` (whether that is ``LOCAL_REACH_M`` or more).
+    """
+    root = pose_to_feature_vec(nodes[0].config, feature_points)
+
+    def reach_of(node: TreeNode) -> float:
+        corners = pose_to_feature_vec(node.config, feature_points)
+        return float(np.linalg.norm(corners - root) / np.sqrt(len(feature_points)))
+
+    reach, before, walks = [reach_of(node) for node in nodes], len(nodes), 0
+    while max(reach) < LOCAL_REACH_M and walks < LOCAL_WALKS and (deadline is None or time.time() < deadline):
+        if len(nodes) > 20 and rng.random() < 0.5:
+            source = nodes[int(rng.choice(np.argsort(reach)[-max(5, len(nodes) // 10):]))]
+        else:
+            source = nodes[int(rng.integers(len(nodes)))]
+        walk(source, local_target(rng, source.config, position_res, rotation_res))
+        reach.extend(reach_of(node) for node in nodes[len(reach):])
+        walks += 1
+    return {"walks": walks, "nodes": len(nodes) - before, "reach_m": max(reach),
+            "out": max(reach) >= LOCAL_REACH_M}
+
+
+def add_kept_tree(nodes: List[TreeNode], node_confs: Dict[int, FullConf], feature_vecs: Dict[int, np.ndarray],
+                  kept: Dict[str, Any], feature_points: Sequence[np.ndarray]) -> None:
+    """Hang an earlier search's tree from the same root pose under a new tree's root, on the new root's whole turns.
+
+    Nodes those turns put outside the joint limits are left out, with what hangs on them; so is the whole tree
+    when its root is another posture.
+
+    Args:
+        nodes (List[TreeNode]): the new tree, only its root so far; the kept nodes are added.
+        node_confs (Dict[int, FullConf]): the new tree's joints per ``id(node)``, added to.
+        feature_vecs (Dict[int, np.ndarray]): the new tree's corner vectors per ``id(node)``, added to.
+        kept (Dict[str, Any]): the earlier tree with its joints (:func:`export_tree_full`).
+        feature_points (Sequence[np.ndarray]): the bar's corners, in the bar frame.
+    """
+    turns = node_confs[id(nodes[0])] - np.asarray(kept["confs"][0], dtype=float)
+    if np.abs(turns - 2.0 * np.pi * np.round(turns / (2.0 * np.pi))).max() > 1e-6:
+        return
+    limits = np.array(list(joint_limits("left")) + list(joint_limits("right")), dtype=float)
+    made = {0: nodes[0]}
+    for parent, child in kept["edges"]:
+        conf = np.asarray(kept["confs"][child], dtype=float) + turns
+        if parent in made and np.all((conf >= limits[:, 0]) & (conf <= limits[:, 1])):
+            pose = (tuple(kept["points"][child]), tuple(kept["quaternions"][child]))
+            node = made[child] = TreeNode(pose, parent=made[parent])
+            nodes.append(node)
+            node_confs[id(node)] = conf
+            feature_vecs[id(node)] = pose_to_feature_vec(pose, feature_points)
 
 
 def plan_pose_birrt(
@@ -3657,9 +3757,15 @@ def plan_pose_birrt(
     endpoint_collision_fn: Optional[Callable[[FullConf], bool]] = None,
     goal_turns_free: bool = False,
     sample_fn: Optional[Callable[[np.random.Generator], PoseLike]] = None,
+    goal_tree: Optional[Dict[str, Any]] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[Optional[List[PoseLike]], Optional[List[FullConf]]]:
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
+
+    A tree is stuck when ``STUCK_WALKS`` of its walks in a row added no node: the other tree then takes every
+    second step. A stuck goal tree is first grown out of its pocket by local walks (:func:`grow_locally`), once;
+    the report is ``debug_tree_out["local_growth"]`` (None without one). ``goal_tree`` is an earlier search's goal
+    tree from the same goal pose (``debug_tree_out["tree_b"]``) to grow on from (:func:`add_kept_tree`).
 
     ``sample_fn`` draws the bar pose a tree grows toward, from the search's random source; None draws uniformly in
     the box around the robot (:func:`sample_pose`).
@@ -3773,6 +3879,8 @@ def plan_pose_birrt(
     # How often a path arrived on the goal's posture with joints whole turns off, per set of turns, and where.
     whole_turn_misses: Counter = Counter()
     arrives_on: Dict[Tuple[float, ...], np.ndarray] = {}
+    # The report of the last attempt's local growth of the goal tree (:func:`grow_locally`), None without one.
+    local_growth: Optional[Dict[str, Any]] = None
 
     for attempt in range(max_attempts):
         start_time = time.time()
@@ -3780,7 +3888,11 @@ def plan_pose_birrt(
             recorder.reset()
         nodes_a, confs_a, fvecs_a = make_tree(start_pose, start_conf)
         nodes_b, confs_b, fvecs_b = make_tree(goal_pose, goal_conf)
+        if goal_tree is not None and enable_ik:
+            add_kept_tree(nodes_b, confs_b, fvecs_b, goal_tree, feature_points)
         stopped_on = "max_iterations"
+        # Per tree, its walks in a row that added no node.
+        missed, local_growth = {"a": 0, "b": 0}, None
 
         for iteration in range(max_iterations):
             total_iterations += 1
@@ -3793,6 +3905,8 @@ def plan_pose_birrt(
             # which tree extends first based on size (smaller grows first), but
             # we always retrace the final path as start->goal.
             grow_a_first = len(nodes_a) <= len(nodes_b)
+            if missed["a" if grow_a_first else "b"] >= STUCK_WALKS and iteration % 2:
+                grow_a_first = not grow_a_first  # a stuck tree leaves the other every second step
             tree_grow, confs_grow, fvecs_grow = (
                 (nodes_a, confs_a, fvecs_a) if grow_a_first else (nodes_b, confs_b, fvecs_b)
             )
@@ -3836,8 +3950,28 @@ def plan_pose_birrt(
                 n_ik_solves += (len(tree_grow) - n_grow_before) + (0 if grow_reached else 1)
             if recorder is not None and not grow_reached:
                 recorder.add(attempt_record, tree=grow_name, phase="extend", iteration=iteration)
+            missed[grow_name] = missed[grow_name] + 1 if new_last is nearest else 0
             if new_last is nearest:
                 # No progress this iteration; move on.
+                if grow_name == "b" and missed["b"] == STUCK_WALKS and local_growth is None and enable_ik:
+                    # * The goal tree is stuck: straight walks do not leave its pocket, short local ones may.
+                    def walk(source: TreeNode, pose: PoseLike) -> None:
+                        nonlocal n_ik_solves
+                        before = len(nodes_b)
+                        reached = extend_toward(
+                            nodes=nodes_b, source=source, target_pose=pose, collision_fn=collision_fn,
+                            joint_collision_fn=joint_collision_fn, draw_color=(0.2, 0.45, 0.85, 0.45),
+                            use_draw=use_draw, position_res=position_res, rotation_res=rotation_res,
+                            dist_metric=dist_metric, feature_points=feature_points, feature_vecs=fvecs_b,
+                            enable_ik=enable_ik, node_confs=confs_b, ik_context=ik_context,
+                            joint_continuity_threshold_rad=joint_continuity_threshold_rad,
+                            use_angle_normalization=use_angle_normalization)[1]
+                        n_ik_solves += (len(nodes_b) - before) + (0 if reached else 1)
+
+                    local_growth = grow_locally(nodes_b, rng, walk, feature_points, position_res, rotation_res,
+                                                deadline=start_time + max_time)
+                    missed["b"] = 0 if local_growth["out"] else missed["b"]
+                    logger.info(f"birrt: goal tree stuck at step {iteration + 1}, grown locally: {local_growth}")
                 continue
 
             # Connect: try to extend the other tree all the way to `new_last`.
@@ -4034,6 +4168,7 @@ def plan_pose_birrt(
             )
             if debug_tree_out is not None:
                 debug_tree_out["n_ik_solves"] = n_ik_solves
+                debug_tree_out["local_growth"] = local_growth
             logger.info(
                 f"birrt: connected after {iteration + 1} iters; "
                 f"tree_a={len(nodes_a)} nodes, tree_b={len(nodes_b)} nodes, path={len(path_poses)} waypoints."
@@ -4058,6 +4193,7 @@ def plan_pose_birrt(
     )
     if debug_tree_out is not None:
         debug_tree_out["n_ik_solves"] = n_ik_solves
+        debug_tree_out["local_growth"] = local_growth
         if stopped_on == "goal_on_other_whole_turns":
             turns = whole_turn_misses.most_common(1)[0][0]  # the set of turns that reached the count
             debug_tree_out["arrives_on"] = [float(v) for v in arrives_on[turns]]

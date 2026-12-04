@@ -45,8 +45,10 @@ def plan(monkeypatch, start_conf, goal_conf, spread=lambda x: 1.0, collides=None
                              "grasp_bar_from_right"))
     poses, confs = core.plan_pose_birrt(
         robot=0, bar_body=0, obstacle_bodies=[], start_pose=START, goal_pose=GOAL, start_conf=start_conf,
-        goal_conf=goal_conf, goal_sample_prob=1.0, position_res=0.01, rotation_res=0.025, random_seed=0,
-        max_iterations=4, max_attempts=options.pop("max_attempts", 1), enable_ik=True, ik_context=context,
+        goal_conf=goal_conf, goal_sample_prob=options.pop("goal_sample_prob", 1.0), position_res=0.01,
+        rotation_res=0.025, random_seed=0,
+        max_iterations=options.pop("max_iterations", 4), max_attempts=options.pop("max_attempts", 1),
+        enable_ik=True, ik_context=context,
         joint_collision_fn=collides,
         joint_continuity_threshold_rad=GATE, use_draw=False, debug_tree_out=profile, **options)
     return poses, confs, profile
@@ -142,3 +144,87 @@ def test_the_whole_turn_stop_counts_each_set_of_turns_on_its_own(monkeypatch):
     assert poses is None and profile["outcome"] == "goal_on_other_whole_turns"
     assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == 2 * core.GOAL_WHOLE_TURN_MISSES - 1
     assert np.allclose(profile["arrives_on"], joints_of(GOAL, -1))
+
+
+# -----------------------------------------------------------------------------
+# * A stuck tree: the other tree's turns, local growth out of a pocket, a kept goal tree
+# -----------------------------------------------------------------------------
+
+
+def behind_a_plate(conf) -> bool:
+    """A plate 10 cm in front of the goal, 20 cm wide and high: no straight walk between the two roots passes."""
+    x, y, z = np.asarray(conf[:3]) / SCALE
+    return 0.85 < x < 0.9 and abs(y) < 0.1 and abs(z - 1.0) < 0.1
+
+
+def in_a_box(conf) -> bool:
+    """Everything farther than 3 cm from the goal collides: the goal tree cannot grow."""
+    return 0.03 < np.linalg.norm(np.asarray(conf[:3]) / SCALE - np.asarray(GOAL[0])) < 0.3
+
+
+def sampler(drawn: list):
+    """A ``sample_fn`` of bar poses in a box around the two roots, each kept in ``drawn``."""
+    def sample(rng):
+        drawn.append(((float(rng.uniform(-0.5, 1.5)), float(rng.uniform(-1.0, 1.0)), float(rng.uniform(0.0, 2.0))),
+                      IDENTITY))
+        return drawn[-1]
+    return sample
+
+
+def test_a_stuck_goal_tree_is_grown_locally_out_of_its_pocket(monkeypatch):
+    start_conf, goal_conf = joints_of(START, -1), joints_of(GOAL, -1)
+    poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, collides=behind_a_plate, max_iterations=400)
+    grown = profile["local_growth"]
+    assert grown["out"] and grown["nodes"] > 0 and grown["reach_m"] >= core.LOCAL_REACH_M
+    assert poses is not None and not any(behind_a_plate(conf) for conf in confs)
+    assert_joined(confs, start_conf, goal_conf)
+
+
+def test_a_search_that_is_not_stuck_draws_as_it_did_without_local_growth(monkeypatch):
+    start_conf, goal_conf = joints_of(START, -1), joints_of(GOAL, -1)
+    runs = []
+    for stuck_walks in (core.STUCK_WALKS, 10 ** 9):  # the second: no tree is ever stuck
+        monkeypatch.setattr(core, "STUCK_WALKS", stuck_walks)
+        drawn = []
+        poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, collides=behind_a_plate,
+                                     max_iterations=400, goal_sample_prob=0.2, sample_fn=sampler(drawn))
+        assert poses is not None and profile["local_growth"] is None
+        runs.append((drawn, np.asarray(confs)))
+    assert runs[0][0] == runs[1][0] and np.array_equal(runs[0][1], runs[1][1])
+
+
+def test_a_stuck_tree_leaves_the_other_tree_every_second_step(monkeypatch):
+    monkeypatch.setattr(core, "LOCAL_WALKS", 20)
+    poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
+                                  max_iterations=200, goal_sample_prob=0.2, sample_fn=sampler([]))
+    grown = profile["local_growth"]
+    assert poses is None and grown["walks"] == 20 and not grown["out"]
+    start_tree, goal_tree = (len(profile[tree]["points"]) for tree in ("tree_a", "tree_b"))
+    # Grown only while it is the smaller tree, the start tree would stay about as small as the goal's.
+    assert start_tree > 10 * goal_tree
+
+
+def test_a_kept_goal_tree_is_grown_on_from_on_the_new_goals_whole_turns(monkeypatch):
+    monkeypatch.setattr(core, "joint_limits", lambda arm: [(-7.0, 7.0)] * 6)
+    turn = 2.0 * np.pi
+    kept = {"points": [[1.0, 0.0, 1.0], [0.9, 0.0, 1.0], [0.8, 0.0, 1.0], [0.9, 0.1, 1.0]],
+            "quaternions": [list(IDENTITY)] * 4, "edges": [[0, 1], [1, 2], [0, 3]],
+            # The second node is 1 rad from a limit on the first joint: a whole turn more leaves the limits.
+            "confs": [[0.0] * 12, [0.1] + [0.0] * 11, [0.2] * 12, [0.3] * 12]}
+    kept["confs"][1][0] = 6.0
+
+    def tree_on(root_conf):
+        root = core.TreeNode((GOAL[0], IDENTITY))
+        nodes, confs, vectors = [root], {id(root): np.asarray(root_conf, dtype=float)}, {}
+        core.add_kept_tree(nodes, confs, vectors, kept, core.get_bar_feature_points())
+        return nodes, confs, vectors
+
+    nodes, confs, vectors = tree_on([0.0, turn] + [0.0] * 10)
+    assert [node.config[0] for node in nodes] == [tuple(point) for point in kept["points"]]
+    assert nodes[2].parent is nodes[1] and nodes[3].parent is nodes[0]
+    assert np.allclose(confs[id(nodes[2])], [0.2, 0.2 + turn] + [0.2] * 10) and len(vectors) == 3
+    # A whole turn more on the first joint: the second node is outside the limits, and the third hangs on it.
+    nodes, confs, _vectors = tree_on([turn] + [0.0] * 11)
+    assert [node.config[0] for node in nodes] == [GOAL[0], (0.9, 0.1, 1.0)]
+    # Another posture at the root: nothing is taken over.
+    assert len(tree_on([0.5] + [0.0] * 11)[0]) == 1

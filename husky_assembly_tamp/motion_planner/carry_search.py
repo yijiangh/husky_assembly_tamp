@@ -512,7 +512,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture), and with ``path_least_room``: where the path comes closest to a joint limit (``joint``, ``row``,
-        ``value_deg``, ``room_deg``, and ``near`` when under ``api.NEAR_LIMIT_WARN_RAD``; reported only). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
+        ``value_deg``, ``room_deg``, and ``near`` when under ``api.NEAR_LIMIT_WARN_RAD``; reported only).
+        Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
         got (``OUTCOMES``; ``carry_goals_refused``, ``carry_starts_refused`` or ``carry_post_failed`` when all
         found paths failed the same way), and ``carry_search["why"]`` says it class by class.
     """

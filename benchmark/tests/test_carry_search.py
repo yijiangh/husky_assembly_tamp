@@ -730,7 +730,8 @@ def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_be
     confs, info = carry.plan()
     assert confs is None and carry.searched == [("a", 3.0)] and carry.asked[2:] == [("goal", "a"), ("goal posture", 1)]
     assert info["failure_reason"] == "carry_goals_refused"
-    assert "4 pair(s) left out for a goal posture the follow-on check refused on the whole turns asked" in info["carry_search"]["why"]
+    assert ("4 pair(s) left out for a goal posture the follow-on check refused on the whole turns asked"
+            in info["carry_search"]["why"])
 
 
 def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_nor_searched(monkeypatch):

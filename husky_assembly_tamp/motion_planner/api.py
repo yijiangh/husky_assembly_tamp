@@ -1277,6 +1277,7 @@ def plan_constrained_dual_arm(
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
     - ``goal_tree`` is an earlier search's locally grown goal tree to the same goal pose
       (``info["profile"]["local_tree"]``), which this search's goal tree grows on from (``core.plan_pose_birrt``).
+      ! It must come from a search with the same bar, scene and collision check: its nodes are not checked again.
     - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
       unlike ``smooth_max_time`` (None = no limit), the same on any machine.
 

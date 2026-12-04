@@ -681,6 +681,10 @@ def test_a_class_asks_the_drive_in_on_until_a_pose_is_taken(monkeypatch):
     confs, info = carry.plan(class_order=("vertical", "back"))
     assert len(info["carry_search"]["classes"]["vertical"]["drive_in"]) == carry_search.DRIVE_GIVE_UP
     assert confs is not None and info["carry_search"]["start"]["label"] == "b"
+    # The class's text says how many poses were left unasked.
+    vertical = info["carry_search"]["classes"]["vertical"]
+    assert vertical["poses_not_asked"] == 4
+    assert "took none of the 8 loading pose(s) asked about (4 more not asked), " in carry_search.class_text(vertical)
 
 
 def test_a_pose_refused_for_lack_of_time_is_asked_again_before_its_class_is_given_up(monkeypatch):
@@ -726,7 +730,7 @@ def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_be
     confs, info = carry.plan()
     assert confs is None and carry.searched == [("a", 3.0)] and carry.asked[2:] == [("goal", "a"), ("goal posture", 1)]
     assert info["failure_reason"] == "carry_goals_refused"
-    assert "4 pair(s) left out for a goal posture the follow-on check refuses" in info["carry_search"]["why"]
+    assert "4 pair(s) left out for a goal posture the follow-on check refused on the whole turns asked" in info["carry_search"]["why"]
 
 
 def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_nor_searched(monkeypatch):
@@ -742,7 +746,8 @@ def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_
     assert back["outcome"] == "goals_refused" and back["pairs_left_out"] == back["pairs"] == 1
     assert back["goal_postures_refused"] == [{"goal_posture": 0, "reason": "insert: no path"}]
     assert info["failure_reason"] == "carry_goals_refused"
-    assert ("back: its 1 pair(s) all end on goal postures the follow-on check refuses (insert: no path)"
+    assert ("back: its 1 pair(s) all end on goal postures the follow-on check refused, each on the whole turns "
+            "asked (insert: no path)"
             in info["carry_search"]["why"])
 
 

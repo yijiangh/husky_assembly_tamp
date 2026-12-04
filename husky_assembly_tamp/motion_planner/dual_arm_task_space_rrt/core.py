@@ -3709,6 +3709,9 @@ def add_kept_tree(nodes: List[TreeNode], node_confs: Dict[int, FullConf], featur
     Nodes those turns put outside the joint limits are left out, with what hangs on them; so is the whole tree
     when its root is another posture.
 
+    ! The kept tree must be of the same bar, scene and collision check as the new one: its nodes are not checked
+    ! again, the caller ensures it.
+
     Args:
         nodes (List[TreeNode]): the new tree, only its root so far; the kept nodes are added.
         node_confs (Dict[int, FullConf]): the new tree's joints per ``id(node)``, added to.
@@ -3772,12 +3775,17 @@ def plan_pose_birrt(
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
 
     A tree is stuck when ``STUCK_WALKS`` of its walks in a row added no node: the other tree then takes every
-    second step. A stuck goal tree still near its root is first grown out of its pocket by local walks
+    second step (``debug_tree_out["stuck_flips"]`` counts them), whichever tree is stuck and however far it got.
+    A search in which neither tree is ever stuck draws as one without this rule. A stuck goal tree whose nodes
+    are all within ``LOCAL_REACH_M`` of its root is first grown out of its pocket by local walks
     (:func:`grow_locally`), once, for ``LOCAL_ROWS_PER_S`` rows per second of ``max_time``; the report is
     ``debug_tree_out["local_growth"]`` (None without one) and the goal tree as that growth left it
     ``debug_tree_out["local_tree"]`` (None when the time limit cut the growth): the same on any machine.
     ``goal_tree`` is an earlier search's ``local_tree`` from the same goal pose to grow on from
     (:func:`add_kept_tree`). Kept and locally grown nodes do not count when the smaller tree is picked.
+
+    ! ``goal_tree`` must come from a search with the same bar, scene and collision check: its nodes are not
+    ! checked again, the caller ensures it.
 
     ``sample_fn`` draws the bar pose a tree grows toward, from the search's random source; None draws uniformly in
     the box around the robot (:func:`sample_pose`).
@@ -3905,7 +3913,7 @@ def plan_pose_birrt(
             add_kept_tree(nodes_b, confs_b, fvecs_b, goal_tree, feature_points)
         stopped_on = "max_iterations"
         # Per tree, its walks in a row that added no node.
-        missed, local_growth, local_nodes = {"a": 0, "b": 0}, None, 0
+        missed, local_growth, local_nodes, stuck_flips = {"a": 0, "b": 0}, None, 0, 0
         # The goal tree's nodes that are its way out of a pocket (kept or grown locally): not counted when the
         # smaller tree is picked to grow, so the start tree is not left to grow alone until it has as many.
         way_out = len(nodes_b) - 1
@@ -3923,6 +3931,7 @@ def plan_pose_birrt(
             grow_a_first = len(nodes_a) <= len(nodes_b) - way_out
             if missed["a" if grow_a_first else "b"] >= STUCK_WALKS and iteration % 2:
                 grow_a_first = not grow_a_first  # a stuck tree leaves the other every second step
+                stuck_flips += 1
             tree_grow, confs_grow, fvecs_grow = (
                 (nodes_a, confs_a, fvecs_a) if grow_a_first else (nodes_b, confs_b, fvecs_b)
             )
@@ -3971,8 +3980,9 @@ def plan_pose_birrt(
                 # No progress this iteration; move on.
                 if grow_name == "b" and missed["b"] == STUCK_WALKS and local_growth is None and enable_ik:
                     # * The goal tree is stuck: straight walks do not leave its pocket, short local ones may.
-                    # ! A local row turns the bar about its centre so far that its ends move one position step:
-                    # ! with the search's own rotation step they move 2.5, past what stands a few mm away.
+                    # ! A local row turns the bar so far that its ends move one position step about its centre,
+                    # ! and up to about 1.9 about a point near its other end: with the search's own rotation step
+                    # ! they move 2.5 and more, past what stands a few mm away.
                     turn_res = min(rotation_res, position_res / BAR_LENGTH)
 
                     def walk(source: TreeNode, pose: PoseLike) -> None:
@@ -4200,6 +4210,7 @@ def plan_pose_birrt(
             if debug_tree_out is not None:
                 debug_tree_out["n_ik_solves"] = n_ik_solves
                 debug_tree_out["local_growth"] = local_growth
+                debug_tree_out["stuck_flips"] = stuck_flips
                 debug_tree_out["local_tree"] = (export_tree_full(nodes_b[:local_nodes], confs_b)[0]
                                                 if local_nodes else None)
             logger.info(
@@ -4227,6 +4238,7 @@ def plan_pose_birrt(
     if debug_tree_out is not None:
         debug_tree_out["n_ik_solves"] = n_ik_solves
         debug_tree_out["local_growth"] = local_growth
+        debug_tree_out["stuck_flips"] = stuck_flips
         debug_tree_out["local_tree"] = export_tree_full(nodes_b[:local_nodes], confs_b)[0] if local_nodes else None
         if stopped_on == "goal_on_other_whole_turns":
             turns = whole_turn_misses.most_common(1)[0][0]  # the set of turns that reached the count

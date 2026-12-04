@@ -15,10 +15,10 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    bar's axis is free: the listed poses are offered with every roll, and so is the class's grid of midpoints.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
-   the retreat follow?). A refused end takes its goal posture out, on any whole turns; from then on a goal
-   posture is asked about before the first search to it (about a second each, so not before). A goal posture in
-   a pocket has its goal tree grown out by local walks, search after search on the same tree; one whose tree
-   got no farther in ``POCKET_WALKS`` of them gets no more searches either.
+   the retreat follow?). An end refused on its own whole turns takes its goal posture out on any; from then on
+   a goal posture is asked about before the first search to it (about a second each, so not before). A goal
+   posture in a pocket has its goal tree grown out by local walks, search after search on the same tree; one
+   whose tree got no farther in ``POCKET_WALKS`` of them gets no more searches either.
 
 A class's searches go in rounds (``PAIR_TIMES``, ``PAIRS_PER_ROUND``): many pairs briefly, then the best few for
 longer, so the wanted class has its long searches too before the next class is tried. The steps after the search
@@ -502,7 +502,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
         all free ones of a tier that has none), pairs, ``drive_in`` per pose asked about (``timed_out``
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
-        (searches whose forked copy gave no answer), ``seams`` (joins that failed where the trees met, by how
+        (searches whose forked copy gave no answer), ``poses_not_asked`` (loading poses with pairs the drive in was
+        not asked about, for a class that gave no carry), ``seams`` (joins that failed where the trees met, by how
         their joints differed there: ``same_joints``, ``whole_turns``, ``other_solution``),
         ``goal_postures_refused`` and ``pairs_left_out`` (the goal
         postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended before
@@ -594,7 +595,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         if index not in ends and any(ends.values()) and not closed(pair):
             ends[index] = goal_verdict(pair["goal"])
             if ends[index]:
-                log(f"[carry] goal posture {index} refused, no search goes to it: {ends[index]}")
+                log(f"[carry] goal posture {index} refused by the follow-on check on the whole turns asked, no "
+                    f"search goes to it on any: {ends[index]}")
         return not closed(pair)
 
     # * Rule 1: the classes in the wanted order; without one, all of them as one class.
@@ -607,7 +609,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         tried = {"poses": 0, "start_postures": 0, "pairs": 0, "drive_in": [], "drive_passed": 0, "searches": 0,
                  "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [], "seconds": 0.0,
                  "timed_out": False, "hung": 0, "goal_postures_refused": [], "pairs_left_out": 0, "stopped": "",
-                 "seams": {}, "outcome": None}
+                 "seams": {}, "poses_not_asked": 0, "outcome": None}
         record["classes"]["/".join(carries)] = tried
         # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
         # of time; pairs: the ranked pairs of the poses the drive in took; every: all its pairs.
@@ -960,6 +962,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         if tried["pairs"] and all(closed(pair) for pair in classes[name]["every"]) and (
                 tried["pairs_left_out"] < tried["pairs"]):
             tried["stopped"] = "the goal tree did not leave its pocket"
+        tried["poses_not_asked"] = len(classes[name]["waiting"])
         tried["outcome"] = ("no_loading_posture" if not tried["start_postures"] else
                             "no_goal_match" if not tried["pairs"] else
                             "goals_refused" if tried["pairs_left_out"] == tried["pairs"] and not tried["searches"]
@@ -982,7 +985,8 @@ def class_text(tried: Dict[str, Any]) -> str:
     if outcome == "no_goal_match":
         return f"{tried['start_postures']} loading posture(s), none on the IK solutions of a goal posture"
     if outcome == "goals_refused":
-        return (f"its {tried['pairs']} pair(s) all end on goal postures the follow-on check refuses "
+        return (f"its {tried['pairs']} pair(s) all end on goal postures the follow-on check refused, each on the "
+                f"whole turns asked "
                 f"({reasons(tried['goal_postures_refused'])})")
     if outcome == "no_drive_in":
         refused = [entry for entry in tried["drive_in"] if not entry["passed"]]
@@ -990,14 +994,16 @@ def class_text(tried: Dict[str, Any]) -> str:
             return (entry["tier"], entry["label"], tuple(entry["midpoint"]), entry["roll_deg"])
 
         late, poses = len({pose(entry) for entry in refused if entry["timed_out"]}), len(set(map(pose, refused)))
-        return (f"the drive in took none of the {poses} loading pose(s) asked about, {late} of them refused for "
+        more = f" ({tried['poses_not_asked']} more not asked)" if tried.get("poses_not_asked") else ""
+        return (f"the drive in took none of the {poses} loading pose(s) asked about{more}, {late} of them refused for "
                 f"lack of time only, not proven ({reasons(refused)})")
     spent = (f"{tried['searches']} search(es) in {tried['seconds']:.0f} s, "
              + (f"{tried['hung']} more gave no answer, " if tried["hung"] else "")
              + ("its time ran out" if tried["timed_out"] else f"searches stopped: {tried['stopped']}"
                 if tried["stopped"] else "every other pair had all its rounds" if tried["hung"]
                 else "every pair had all its rounds")
-             + (f", {tried['pairs_left_out']} pair(s) left out for a goal posture the follow-on check refuses"
+             + (f", {tried['pairs_left_out']} pair(s) left out for a goal posture the follow-on check refused on "
+                  "the whole turns asked"
                 if tried["pairs_left_out"] else ""))
     if outcome == "no_route":
         return f"no search connected: {spent}"

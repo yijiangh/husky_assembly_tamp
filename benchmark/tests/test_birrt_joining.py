@@ -194,7 +194,8 @@ def test_a_search_that_is_not_stuck_draws_as_it_did_without_local_growth(monkeyp
         drawn = []
         poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, collides=behind_a_plate,
                                      max_iterations=400, goal_sample_prob=0.2, sample_fn=sampler(drawn))
-        assert poses is not None and profile["local_growth"] is None
+        # Neither tree has ``STUCK_WALKS`` walks in a row that add no node: no step is handed to the other tree.
+        assert poses is not None and profile["local_growth"] is None and profile["stuck_flips"] == 0
         runs.append((drawn, np.asarray(confs)))
     assert runs[0][0] == runs[1][0] and np.array_equal(runs[0][1], runs[1][1])
 
@@ -208,6 +209,7 @@ def test_a_stuck_tree_leaves_the_other_tree_every_second_step(monkeypatch):
     start_tree, goal_tree = (len(profile[tree]["points"]) for tree in ("tree_a", "tree_b"))
     # Grown only while it is the smaller tree, the start tree would stay about as small as the goal's.
     assert start_tree > 10 * goal_tree
+    assert profile["stuck_flips"] > 50
 
 
 def test_a_kept_goal_tree_is_grown_on_from_on_the_new_goals_whole_turns(monkeypatch):

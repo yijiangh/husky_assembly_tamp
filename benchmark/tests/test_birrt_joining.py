@@ -200,11 +200,11 @@ def test_a_search_that_is_not_stuck_draws_as_it_did_without_local_growth(monkeyp
 
 
 def test_a_stuck_tree_leaves_the_other_tree_every_second_step(monkeypatch):
-    monkeypatch.setattr(core, "LOCAL_WALKS", 20)
+    monkeypatch.setattr(core, "LOCAL_ROWS_PER_S", 1.0)  # 30 rows in the search's 30 s
     poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
                                   max_iterations=200, goal_sample_prob=0.2, sample_fn=sampler([]))
     grown = profile["local_growth"]
-    assert poses is None and grown["walks"] == 20 and not grown["out"]
+    assert poses is None and 30 <= grown["walks"] + grown["nodes"] < 30 + core.LOCAL_STEPS and not grown["out"]
     start_tree, goal_tree = (len(profile[tree]["points"]) for tree in ("tree_a", "tree_b"))
     # Grown only while it is the smaller tree, the start tree would stay about as small as the goal's.
     assert start_tree > 10 * goal_tree
@@ -241,9 +241,37 @@ def test_a_tree_already_far_from_its_root_is_not_grown_locally():
     far = core.TreeNode(((GOAL[0][0] - core.LOCAL_REACH_M, 0.0, 1.0), IDENTITY), parent=root)
     walked = []
     grown = core.grow_locally([root, far], np.random.default_rng(0), lambda *walk: walked.append(walk),
-                              core.get_bar_feature_points(), 0.01, 0.025)
-    assert grown == {"walks": 0, "nodes": 0, "reach_m": pytest.approx(core.LOCAL_REACH_M), "out": True}
+                              core.get_bar_feature_points(), 0.01, 0.025, max_rows=100)
+    assert grown == {"walks": 0, "nodes": 0, "reach_m": pytest.approx(core.LOCAL_REACH_M), "out": True,
+                     "complete": True}
     assert not walked
+
+
+def test_local_growth_ends_by_its_rows_and_the_kept_tree_is_the_tree_as_it_left_it(monkeypatch):
+    monkeypatch.setattr(core, "LOCAL_ROWS_PER_S", 2.0)  # 60 rows in the search's 30 s
+    trees = []
+    for steps in (200, 300):  # the search goes on for longer after the growth: the kept tree is the same
+        _poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
+                                       max_iterations=steps, goal_sample_prob=0.2, sample_fn=sampler([]))
+        grown = profile["local_growth"]
+        assert grown["complete"] and 60 <= grown["walks"] + grown["nodes"] < 60 + core.LOCAL_STEPS
+        trees.append(profile["local_tree"])
+    assert trees[0] == trees[1] and len(trees[0]["points"]) > grown["nodes"]
+
+
+def test_local_growth_cut_by_the_time_limit_says_so_and_its_tree_is_not_kept(monkeypatch):
+    clock = iter(range(10 ** 6))
+    monkeypatch.setattr(core.time, "time", lambda: float(next(clock)))
+    root = core.TreeNode((GOAL[0], IDENTITY))
+    grown = core.grow_locally([root], np.random.default_rng(0), lambda *walk: None, core.get_bar_feature_points(),
+                              0.01, 0.025, max_rows=100, deadline=5.0)
+    assert grown["walks"] == 5 and not grown["complete"]
+    # In a search: the time limit ends the growth before its rows are through.
+    monkeypatch.setattr(core, "LOCAL_ROWS_PER_S", 1000.0)
+    _poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
+                                   max_iterations=10 ** 6, max_time=40.0, goal_sample_prob=0.2,
+                                   sample_fn=sampler([]))
+    assert profile["local_growth"]["complete"] is False and profile["local_tree"] is None
 
 
 def test_a_local_walk_is_a_dozen_rows_that_move_the_bars_ends_two_position_steps_at_most():

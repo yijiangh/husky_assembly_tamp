@@ -198,8 +198,8 @@ class Carry:
         refuse_start: labels whose loading posture is refused; refuse_goal: indices of the goal postures refused,
             as a path's end and when asked about before a search.
         stuck: indices of the goal postures no search connects to: each search grows its goal tree by
-            ``POCKET_WALKS`` local walks and leaves it in its pocket. ``trees``: per search, the goal tree it was
-            handed.
+            ``POCKET_WALKS`` local walks and leaves it in its pocket; of those in ``cut`` the time limit cuts the
+            growth. ``trees``: per search, the goal tree it was handed.
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
             ("goal posture", index) for one asked about before a search.
@@ -210,7 +210,7 @@ class Carry:
         self.tiers = {"grid": [], **(tiers if tiers is not None else {"listed": [start("a"), start("b", pose=1)]})}
         self.goals, self.branch_pairs = [POSTURE + 0.1], 4
         self.connects, self.refuse_start, self.refuse_goal, self.post_fails = {}, set(), set(), set()
-        self.drive_length, self.stuck, self.trees = {}, set(), []
+        self.drive_length, self.stuck, self.cut, self.trees = {}, set(), set(), []
         # Labels the drive in refuses for lack of time, and those of them it takes when asked again.
         self.late, self.late_passes, self.refused, self.time_limit = set(), set(), [], 8.0
         self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
@@ -271,10 +271,12 @@ class Carry:
             self.now += max_time
             searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
             # The first search gets the tree 10 cm far, the later ones a millimetre farther each.
+            complete = posture not in self.cut
             return None, {"failure_reason": "max_time", "profile": {
-                "tree_b": {"searches": searches}, "extend_stop_reasons": {"collision": 5, "seam_whole_turns": 2},
+                "tree_b": {"searches": 99}, "local_tree": {"searches": searches} if complete else None,
+                "extend_stop_reasons": {"collision": 5, "seam_whole_turns": 2},
                 "local_growth": {"walks": carry_search.POCKET_WALKS, "nodes": 9, "reach_m": 0.1 + 1e-3 * searches,
-                                 "out": False}}}
+                                 "out": False, "complete": complete}}}
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
             return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
@@ -726,6 +728,17 @@ def test_a_goal_posture_whose_goal_tree_does_not_leave_its_pocket_gets_no_more_s
     assert confs is not None and carry.searched == [(label, 3.0) for label in "ababc"]
     # Each search to a goal posture grows on from the tree the one before it left; the other posture has none.
     assert carry.trees == [None, {"searches": 1}, None, None, None]
+    # A growth the time limit cut is neither kept nor counted: the searches to its goal posture go on, from no tree.
+    carry = Carry(monkeypatch, {"listed": listed})
+    carry.goals, carry.stuck, carry.cut = [POSTURE + 0.1, POSTURE + 0.12], {0}, {0}
+    confs, info = carry.plan()
+    assert carry.trees == [None] * len(carry.searched) and len(carry.searched) > 5
+    # Nor is the growth of a search that got only the rest of its class's time: the second one here, which would
+    # have closed the goal posture.
+    carry, lines = Carry(monkeypatch, {"listed": listed}), []
+    carry.goals, carry.stuck = [POSTURE + 0.1], {0}
+    confs, info = carry.plan(max_time=5.0, log=lines.append)
+    assert carry.searched == [("a", 3.0), ("b", 2.0)] and not [line for line in lines if "no farther" in line]
     # Every goal posture stuck: the class's searches stop, and the next class has none.
     carry = Carry(monkeypatch, {"listed": [start(label, pose, carry="vertical") for pose, label in enumerate("abc")]
                                 + [start("d", pose=3, carry="back")]})

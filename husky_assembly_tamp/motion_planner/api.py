@@ -1275,8 +1275,8 @@ def plan_constrained_dual_arm(
       waypoints, as the roadmap backend does: the latest step's path that passes is returned
       (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
-    - ``goal_tree`` is an earlier search's goal tree to the same goal pose (``info["profile"]["tree_b"]``), which
-      this search's goal tree grows on from (``core.plan_pose_birrt``).
+    - ``goal_tree`` is an earlier search's locally grown goal tree to the same goal pose
+      (``info["profile"]["local_tree"]``), which this search's goal tree grows on from (``core.plan_pose_birrt``).
     - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
       unlike ``smooth_max_time`` (None = no limit), the same on any machine.
 

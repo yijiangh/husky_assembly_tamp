@@ -796,8 +796,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         once the rounds are through, pairs of newly taken poses are searched while there are any."""
         cls, tried = classes[name], classes[name]["tried"]
 
-        def book(pair: Dict[str, Any], confs, found: Dict[str, Any], marks: Dict[str, Any], limit: float):
-            """Book one search's result; returns the carry and its info when it gave one, else None."""
+        def book(pair: Dict[str, Any], confs, found: Dict[str, Any], marks: Dict[str, Any], limit: float,
+                 whole: bool):
+            """Book one search's result (``whole``: it had its round's full time limit); returns the carry and its
+            info when it gave one, else None."""
             start = pair["start"]
             pair["searched"] = True
             record["searches"] += 1
@@ -808,14 +810,16 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 if why.startswith("seam_"):
                     tried["seams"][why[5:]] = tried["seams"].get(why[5:], 0) + count
             local = (found.get("profile") or {}).get("local_growth")
-            if local:
-                # The goal tree was grown locally: the next search to this goal posture grows on from the farthest.
+            if local and local["complete"] and whole:
+                # The goal tree was grown locally: the next search to this goal posture grows on from the farthest,
+                # as the growth left it. A growth the time limit cut, or of a search that got only the rest of its
+                # class's time, is not kept or counted: it is not the same on another machine.
                 index = pair["goal_posture"]
                 pocket = grown.setdefault(index, {"walks": 0, "reach_m": 0.0, "out": False})
                 farther = local["reach_m"] > pocket["reach_m"] + POCKET_GAIN_M
                 pocket["walks"] = 0 if farther else pocket["walks"] + local["walks"]
                 if local["reach_m"] > pocket["reach_m"]:
-                    pocket.update(tree=found["profile"]["tree_b"], reach_m=local["reach_m"], out=local["out"])
+                    pocket.update(tree=found["profile"]["local_tree"], reach_m=local["reach_m"], out=local["out"])
                 if closed(pair) and not ends.get(index):
                     log(f"[carry] goal posture {index}: the goal tree got no farther than {pocket['reach_m']:.2f} m "
                         f"in {pocket['walks']} local walks, no more searches go to it")
@@ -898,7 +902,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                     took_all += took - marks["post_s"]
                     if pair.get("dropped") or not follows(pair):  # by a result before it: as if not searched
                         continue
-                    carry = book(pair, confs, found, marks, own_limit)
+                    carry = book(pair, confs, found, marks, own_limit, own_limit >= float(limit))
                     if carry is not None:
                         results.close()
                         return carry

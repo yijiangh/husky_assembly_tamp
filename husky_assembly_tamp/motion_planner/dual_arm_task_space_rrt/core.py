@@ -3623,9 +3623,12 @@ GOAL_WHOLE_TURN_MISSES = 3
 #: A tree is stuck when this many of its walks in a row added no node. The other tree then takes every second step,
 #: and a stuck goal tree is first grown by local walks (:func:`grow_locally`), once per search.
 STUCK_WALKS = 30
-#: Rows of one local walk, how far a tree must get from its root to be out of a pocket (the travel of the bar's
-#: corners, root mean square, metres) and the local walks after which it is given up as closed in.
-LOCAL_STEPS, LOCAL_REACH_M, LOCAL_WALKS = 12, 0.35, 3000
+#: Rows of one local walk, and how far a tree must get from its root to be out of a pocket (the travel of the bar's
+#: corners, root mean square, metres).
+LOCAL_STEPS, LOCAL_REACH_M = 12, 0.35
+#: Rows a search's local growth may try, per second of the search's time limit: a count, so that the growth ends
+#: the same on any machine. About half of what the lab PC checks in that time (~250 rows a second).
+LOCAL_ROWS_PER_S = 120.0
 
 
 def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, rotation_res: float) -> PoseLike:
@@ -3655,10 +3658,12 @@ def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, 
 
 def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
                  walk: Callable[[TreeNode, PoseLike], Any], feature_points: Sequence[np.ndarray],
-                 position_res: float, rotation_res: float, deadline: Optional[float] = None) -> Dict[str, Any]:
+                 position_res: float, rotation_res: float, max_rows: int,
+                 deadline: Optional[float] = None) -> Dict[str, Any]:
     """Grow a tree out of a pocket by short walks to nearby poses from its own nodes, the far ones half the time.
 
-    Ends when a node is ``LOCAL_REACH_M`` from the root, after ``LOCAL_WALKS`` walks, or at ``deadline``.
+    Ends when a node is ``LOCAL_REACH_M`` from the root or ``max_rows`` rows were tried: the same tree on any
+    machine for a random source. Only ``deadline`` cuts it short, and the report then says so.
 
     Args:
         nodes (List[TreeNode]): the tree, root first; ``walk`` adds to it.
@@ -3668,11 +3673,12 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
         feature_points (Sequence[np.ndarray]): the bar's corners, in the bar frame.
         position_res (float): the search's position step, metres.
         rotation_res (float): the walks' rotation step, radians.
+        max_rows (int): the rows to try at most, a walk's added nodes and one more each.
         deadline (Optional[float]): ``time.time()`` to stop at; None for no time limit.
 
     Returns:
-        Dict[str, Any]: ``walks``, ``nodes`` (added), ``reach_m`` (the farthest node's distance from the root) and
-        ``out`` (whether that is ``LOCAL_REACH_M`` or more).
+        Dict[str, Any]: ``walks``, ``nodes`` (added), ``reach_m`` (the farthest node's distance from the root),
+        ``out`` (whether that is ``LOCAL_REACH_M`` or more) and ``complete`` (False when the deadline cut it).
     """
     root = pose_to_feature_vec(nodes[0].config, feature_points)
 
@@ -3680,8 +3686,11 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
         corners = pose_to_feature_vec(node.config, feature_points)
         return float(np.linalg.norm(corners - root) / np.sqrt(len(feature_points)))
 
-    reach, before, walks = [reach_of(node) for node in nodes], len(nodes), 0
-    while max(reach) < LOCAL_REACH_M and walks < LOCAL_WALKS and (deadline is None or time.time() < deadline):
+    reach, before, walks, complete = [reach_of(node) for node in nodes], len(nodes), 0, True
+    while max(reach) < LOCAL_REACH_M and (len(nodes) - before) + walks < max_rows:
+        if deadline is not None and time.time() >= deadline:
+            complete = False
+            break
         if len(nodes) > 20 and rng.random() < 0.5:
             source = nodes[int(rng.choice(np.argsort(reach)[-max(5, len(nodes) // 10):]))]
         else:
@@ -3690,7 +3699,7 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
         reach.extend(reach_of(node) for node in nodes[len(reach):])
         walks += 1
     return {"walks": walks, "nodes": len(nodes) - before, "reach_m": max(reach),
-            "out": max(reach) >= LOCAL_REACH_M}
+            "out": max(reach) >= LOCAL_REACH_M, "complete": complete}
 
 
 def add_kept_tree(nodes: List[TreeNode], node_confs: Dict[int, FullConf], feature_vecs: Dict[int, np.ndarray],
@@ -3764,9 +3773,11 @@ def plan_pose_birrt(
 
     A tree is stuck when ``STUCK_WALKS`` of its walks in a row added no node: the other tree then takes every
     second step. A stuck goal tree still near its root is first grown out of its pocket by local walks
-    (:func:`grow_locally`), once; the report is ``debug_tree_out["local_growth"]`` (None without one).
-    ``goal_tree`` is an earlier search's goal tree from the same goal pose (``debug_tree_out["tree_b"]``) to grow
-    on from (:func:`add_kept_tree`). Kept and locally grown nodes do not count when the smaller tree is picked.
+    (:func:`grow_locally`), once, for ``LOCAL_ROWS_PER_S`` rows per second of ``max_time``; the report is
+    ``debug_tree_out["local_growth"]`` (None without one) and the goal tree as that growth left it
+    ``debug_tree_out["local_tree"]`` (None when the time limit cut the growth): the same on any machine.
+    ``goal_tree`` is an earlier search's ``local_tree`` from the same goal pose to grow on from
+    (:func:`add_kept_tree`). Kept and locally grown nodes do not count when the smaller tree is picked.
 
     ``sample_fn`` draws the bar pose a tree grows toward, from the search's random source; None draws uniformly in
     the box around the robot (:func:`sample_pose`).
@@ -3894,7 +3905,7 @@ def plan_pose_birrt(
             add_kept_tree(nodes_b, confs_b, fvecs_b, goal_tree, feature_points)
         stopped_on = "max_iterations"
         # Per tree, its walks in a row that added no node.
-        missed, local_growth = {"a": 0, "b": 0}, None
+        missed, local_growth, local_nodes = {"a": 0, "b": 0}, None, 0
         # The goal tree's nodes that are its way out of a pocket (kept or grown locally): not counted when the
         # smaller tree is picked to grow, so the start tree is not left to grow alone until it has as many.
         way_out = len(nodes_b) - 1
@@ -3978,9 +3989,10 @@ def plan_pose_birrt(
                         n_ik_solves += (len(nodes_b) - before) + (0 if reached else 1)
 
                     grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, turn_res,
-                                         deadline=start_time + max_time)
+                                         int(LOCAL_ROWS_PER_S * max_time), deadline=start_time + max_time)
                     if grown["walks"]:  # with none the tree was out of any pocket already
                         local_growth, way_out = grown, way_out + grown["nodes"]
+                        local_nodes = len(nodes_b) if grown["complete"] else 0
                         missed["b"] = 0 if grown["out"] else missed["b"]
                         logger.info(f"birrt: goal tree stuck at step {iteration + 1}, grown locally: {grown}")
                 continue
@@ -4188,6 +4200,8 @@ def plan_pose_birrt(
             if debug_tree_out is not None:
                 debug_tree_out["n_ik_solves"] = n_ik_solves
                 debug_tree_out["local_growth"] = local_growth
+                debug_tree_out["local_tree"] = (export_tree_full(nodes_b[:local_nodes], confs_b)[0]
+                                                if local_nodes else None)
             logger.info(
                 f"birrt: connected after {iteration + 1} iters; "
                 f"tree_a={len(nodes_a)} nodes, tree_b={len(nodes_b)} nodes, path={len(path_poses)} waypoints."
@@ -4213,6 +4227,7 @@ def plan_pose_birrt(
     if debug_tree_out is not None:
         debug_tree_out["n_ik_solves"] = n_ik_solves
         debug_tree_out["local_growth"] = local_growth
+        debug_tree_out["local_tree"] = export_tree_full(nodes_b[:local_nodes], confs_b)[0] if local_nodes else None
         if stopped_on == "goal_on_other_whole_turns":
             turns = whole_turn_misses.most_common(1)[0][0]  # the set of turns that reached the count
             debug_tree_out["arrives_on"] = [float(v) for v in arrives_on[turns]]

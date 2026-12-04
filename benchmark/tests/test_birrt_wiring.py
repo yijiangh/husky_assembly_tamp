@@ -308,12 +308,40 @@ def test_compas_fab_checks_the_rows_the_steps_after_the_search_left(monkeypatch)
     wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)
     confs, info = wiring.plan(pinned=True)
     assert len(confs) == 3 and info["post_check"]["ok"] and info["post_check"]["n_waypoints"] == 3
-    # A row only the smoothed path has, which the check refuses: the plan fails, naming the row.
+    # A row only the smoothed path has, which the check refuses: the row is named, and the found path comes back.
     wiring.colliding = [np.full(12, 0.65)]
     confs, info = wiring.plan(pinned=True)
-    assert confs is None and info["failure_reason"] == "post_path_collision"
+    assert len(confs) == 4 and np.allclose(confs, wiring.found[1]) and len(info["path_poses"]) == 4
     assert info["final_check"]["ok"] and info["post_check"]["waypoint"] == 1
     assert info["post_check"]["pairs"] == [("bar", "mate")]
+    assert info["post_check"]["fallback"] == {"used": "search", "failed": []}
+    assert info["smooth_profile"]["dropped"] and "post check" in info["smooth_profile"]["reason"]
+
+
+def test_a_path_whose_rows_compas_fab_refuses_falls_back_to_the_found_path_split_where_it_is_free(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)
+    wiring.colliding = [np.full(12, 0.65)]  # the smoothed path's middle row
+
+    def densified(path_poses, path_confs, *, profile_out, **_kwargs):
+        """The smoothed path as it is; the found path split into six rows, none at 0.65."""
+        profile_out.update(split=1, kept=len(path_confs), added=2)
+        return (path_poses, path_confs) if len(path_confs) == 3 else path_between(wiring.start, wiring.picked, 6)
+
+    monkeypatch.setattr(smooth, "densify_dual_arm_path", densified)
+    confs, info = wiring.plan(pinned=True, densify_step=0.1)
+    assert len(confs) == 6 and info["post_check"]["fallback"] == {"used": "search, densified", "failed": []}
+    assert "dropped" not in info["densify_profile"] and info["smooth_profile"]["dropped"]
+    # The found path collides between its rows (the fast check, densely): the plan fails after all.
+    high = lambda conf, *args: conf[1] > 2.0  # noqa: E731
+    high.explain = lambda conf: [("bar", "post")]
+    monkeypatch.setattr(api, "_search_collision_fn", lambda *args: high)
+    monkeypatch.setattr(smooth, "densify_dual_arm_path", lambda poses, confs, *, profile_out, **_kwargs: (
+        profile_out.update(split=0, kept=len(confs), added=0) or (poses, confs)))
+    wiring.found[1][1][1] = 3.0
+    confs, info = wiring.plan(pinned=True, densify_step=0.1, dense_check_step_deg=1.0)
+    assert confs is None and info["failure_reason"] == "post_path_collision"
+    assert info["post_check"]["fallback"] == {"used": None, "failed": ["search, densified", "search"]}
 
 
 def test_the_compas_fab_check_leaves_the_state_it_was_given_unchanged():

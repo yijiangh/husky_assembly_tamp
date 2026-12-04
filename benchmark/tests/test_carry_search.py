@@ -631,6 +631,22 @@ def test_a_refused_end_posture_drops_its_pair_and_the_search_goes_on(monkeypatch
     assert info["carry_search"]["goals_rejected"][0]["reason"] == "insert: no path"
 
 
+def test_a_pair_whose_found_path_compas_fab_refuses_is_not_searched_again(monkeypatch):
+    carry = Carry(monkeypatch)
+    carry.connects = {"b": 10.0}
+    search = carry.search
+
+    def refused_for_a(planner, start_conf, **options):
+        if carry.label_of(start_conf) != "a":
+            return search(planner, start_conf, **options)
+        carry.searched.append(("a", options["max_time"]))
+        return None, {"failure_reason": "search_path_collision"}
+
+    monkeypatch.setattr(api, "plan_constrained_dual_arm", refused_for_a)
+    confs, info = carry.plan()
+    assert confs is not None and carry.searched == [("a", 3.0), ("b", 3.0), ("b", 10.0)]
+
+
 def test_a_class_stops_searching_when_its_share_of_the_time_is_up(monkeypatch):
     carry = Carry(monkeypatch)
     confs, info = carry.plan(max_time=5.0)

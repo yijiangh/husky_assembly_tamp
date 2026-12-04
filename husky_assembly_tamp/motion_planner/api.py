@@ -1278,7 +1278,9 @@ def plan_constrained_dual_arm(
       unlike ``smooth_max_time``, the same on any machine.
 
     compas_fab's check judges the found path (``info["final_check"]``) and the rows of the finished one
-    (``info["post_check"]``; ``failure_reason`` ``post_path_collision``). The search, the smoothing, the rounding and
+    (``info["post_check"]``). When those collide, the found path comes back, split and dense checked as the dense
+    check's fallback does (``info["post_check"]["fallback"]``); only when that fails too is the ``failure_reason``
+    ``post_path_collision``. The search, the smoothing, the rounding and
     the densifying try their rows with the fast check (``_search_collision_fn``), which reports the same contacts.
 
     ``strict_contacts`` (default True) plans with nothing the arms carry or
@@ -1950,9 +1952,37 @@ def plan_constrained_dual_arm(
                                   "wall_s": perf_counter() - check_start}
             if hit is not None:
                 info["post_check"].update(waypoint=hit, pairs=joint_collision_fn.explain(path_confs[hit]))
-                info["failure_reason"] = "post_path_collision"
-                planner.set_robot_cell_state(start_state)
-                return None, info
+                # * Back to the search's path, which passed this check: split as the dense check's fallback does, and
+                # * kept split when that is free too.
+                for name, _poses, _confs in stages[1:]:
+                    key, undone = _STEP_PROFILES[_STAGE_STEPS[name]]
+                    if key in info:
+                        info[key].update(undone, dropped=True, reason="a row collides (compas_fab's post check)")
+                fallback = info["post_check"]["fallback"] = {"used": None, "failed": []}
+                tries = [("search", stages[0][1], stages[0][2])]
+                if densify_step != 0.0:
+                    split = _unless_end_moved(info, "densify", tries[0][1:], _densify(
+                        info, stages[0][1], stages[0][2], post_scene, search_collision_fn, post_threshold,
+                        densify_step), end_turns_free)
+                    tries.insert(0, ("search, densified", *split))
+                for name, poses, confs in tries:
+                    free = dense_check_step_deg <= 0.0 or _latest_dense_free(
+                        [(name, poses, confs)], lambda dense: [search_collision_fn(conf) for conf in dense],
+                        dense_check_step_deg, joint_collision_fn.explain)[0] is not None
+                    # The search's own rows passed this check already.
+                    if free and (name == "search" or not any(joint_collision_fn(conf) for conf in confs)):
+                        fallback["used"], path_poses, path_confs = name, poses, confs
+                        break
+                    fallback["failed"].append(name)
+                if fallback["used"] != "search, densified" and "densify_profile" in info:
+                    info["densify_profile"].update(_STEP_PROFILES["densify"][1], dropped=True,
+                                                   reason="a row collides (compas_fab's post check)")
+                info["post_check"]["wall_s"] = perf_counter() - check_start
+                if fallback["used"] is None:
+                    info["failure_reason"] = "post_path_collision"
+                    planner.set_robot_cell_state(start_state)
+                    return None, info
+                info["path_poses"] = path_poses
 
     # Restore: WorldSaver already rewound the pybullet world; this re-syncs
     # cfab's Python-side cache to start_state (the RRT's last collision check

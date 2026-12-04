@@ -776,8 +776,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 pair["dropped"] = True
                 tried["post_failed"].append({**what, "reason": reason})
                 log(f"[carry] a path from {start['label']} failed after the search: {reason}")
-            elif reason in ("start_in_collision", "goal_in_collision"):
-                pair["dropped"] = True  # compas_fab's check of the ends disagrees with the fast one
+            elif reason in ("start_in_collision", "goal_in_collision", "search_path_collision"):
+                pair["dropped"] = True  # compas_fab's check disagrees with the fast one here: not searched again
             return None
 
         done = 0

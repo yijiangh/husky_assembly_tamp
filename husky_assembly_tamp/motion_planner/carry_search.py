@@ -280,8 +280,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         active_bar_id (str): the carried bar's rigid-body name.
         goal_ee_frames (Dict[str, Any]): the goal flange frames, ``left`` and ``right``.
         loading_poses (Sequence[Dict[str, Any]]): the listed loading poses (:func:`start_postures`), offered at
-            every roll; the class grid is added when a class's turn comes (or before, when its listed poses give
-            no pair).
+            every roll; the class grid is added when a class's turn needs more poses than the drive in took
+            before it (or before, when its listed poses give no pair).
         home_conf (Sequence[float]): the robot's home joints (twelve).
         goal_accept (Optional[Callable[[np.ndarray], str]]): asked about the joints a found path ends on: "" to
             take them, or why not.
@@ -462,10 +462,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         two ends are taken or its share of the search time is up. Returns the carry (or None) and the search time
         used, seconds."""
         cls = classes[name]
-        # * Rule 2 before this class's searches: all its loading poses listed, and while none drives in the drive
-        # * in is asked on, in rank order, then again with more time about those refused for lack of it.
+        # * Rule 2 before this class's searches: while none of its poses drives in, all of them are listed and the
+        # * drive in is asked on, in rank order, then again with more time about those refused for lack of it.
         drive_until = perf_counter() + share
-        while cls["tiers"]:
+        while cls["tiers"] and not cls["pairs"]:
             add_tier(name)
         while not cls["pairs"] and cls["waiting"] and perf_counter() < drive_until:
             ask(name, 1)
@@ -477,13 +477,16 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def rounds(name: str, clock: Dict[str, float], drive_until: float):
         """The rounds of searches of a class's turn: round by round the best pairs, each round longer and on
-        fewer; before each further round the drive in is asked about more poses (not on the search time), and
+        fewer; before each further round the rest of the class's poses are listed (the first round needs only
+        those asked about so far) and the drive in is asked about more poses (neither on the search time), and
         once the rounds are through, pairs of newly taken poses are searched while there are any."""
         cls, tried = classes[name], classes[name]["tried"]
         done = 0
         while True:
             if done:
                 paused = perf_counter()
+                while cls["tiers"]:
+                    add_tier(name)
                 if paused < drive_until:
                     ask(name, DRIVE_CHECKS * width)
                 clock["until"] += perf_counter() - paused

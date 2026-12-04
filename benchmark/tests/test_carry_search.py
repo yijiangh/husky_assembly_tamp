@@ -292,7 +292,15 @@ def test_every_pair_gets_a_short_search_before_any_gets_a_long_one(monkeypatch):
     assert info["carry_search"]["start"]["search_limit_s"] == 10.0
 
 
-def test_the_grid_is_listed_when_a_classs_turn_comes_and_asked_about_before_it_is_searched(monkeypatch):
+def test_the_grid_is_not_listed_when_the_first_round_gives_the_carry(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("a")], "grid": [start("g", conf=POSTURE + 0.01)]})
+    carry.connects = {"a": 3.0}
+    confs, info = carry.plan()
+    assert confs is not None and carry.solved == ["listed"] and carry.searched == [("a", 3.0)]
+    assert info["carry_search"]["start"]["tier"] == "listed"
+
+
+def test_the_grid_is_listed_and_asked_about_before_a_classs_second_round(monkeypatch):
     tiers = {"listed": [start("a")], "grid": [start("g", conf=POSTURE + 0.01)]}
     carry = Carry(monkeypatch, tiers)
     carry.connects = {"a": 10.0, "g": 10.0}

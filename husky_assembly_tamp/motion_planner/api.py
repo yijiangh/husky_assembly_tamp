@@ -1274,6 +1274,10 @@ def plan_constrained_dual_arm(
       (``info["dense_check"]``), or ``failure_reason`` is ``dense_check_collision``.
     - ``sample_fn`` replaces the search's uniform draw of bar poses (``core.plan_pose_birrt``).
 
+    compas_fab's check judges the found path (``info["final_check"]``) and the rows of the finished one
+    (``info["post_check"]``; ``failure_reason`` ``post_path_collision``). The search, the smoothing, the rounding and
+    the densifying try their rows with the fast check (``_search_collision_fn``), which reports the same contacts.
+
     ``strict_contacts`` (default True) plans with nothing the arms carry or
     wear allowed to touch a standing body: the contacts the scene allows
     for the mate this transfer ends before (the tool and the receiver, the
@@ -1732,8 +1736,8 @@ def plan_constrained_dual_arm(
     # Whether the steps after the search may move the end by whole turns: not once a caller accepted it.
     end_turns_free = turns_free and accept_found is None
     with pp.WorldSaver():
-        # * The search checks with the fast check; the ends, the found path and everything after it (repair,
-        # * smoothing, rounding, densifying) with compas_fab's.
+        # * compas_fab's check judges the ends, the found path, the repair and the finished path's rows. The search
+        # * and the steps that try many rows on the way (smoothing, rounding, densifying) use the fast check.
         joint_collision_fn = search_collision_fn = None
         if enforce_collision:
             joint_collision_fn = _build_cfab_collision_fn(
@@ -1869,7 +1873,7 @@ def plan_constrained_dual_arm(
                 path_confs=path_confs,
                 scene=post_scene,
                 pose_collision_fn=None,
-                joint_collision_fn=joint_collision_fn,
+                joint_collision_fn=search_collision_fn,
                 feature_points=feature_points,
                 position_res=position_res,
                 rotation_res=rotation_res,
@@ -1889,13 +1893,13 @@ def plan_constrained_dual_arm(
         if round_corners is not None and path_confs is not None:
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "round_corners", found, _round_corners(
-                info, round_corners, path_poses, path_confs, post_scene, joint_collision_fn, feature_points,
+                info, round_corners, path_poses, path_confs, post_scene, search_collision_fn, feature_points,
                 position_res, rotation_res, post_threshold), end_turns_free)
             stages.append(("rounded", path_poses, path_confs))
         if densify_step != 0.0 and path_poses is not None and path_confs is not None:
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "densify", found, _densify(
-                info, path_poses, path_confs, post_scene, joint_collision_fn, post_threshold, densify_step),
+                info, path_poses, path_confs, post_scene, search_collision_fn, post_threshold, densify_step),
                 end_turns_free)
             stages.append(("densified", path_poses, path_confs))
         if dense_check_step_deg > 0.0 and search_collision_fn is not None and path_confs is not None:
@@ -1919,7 +1923,7 @@ def plan_constrained_dual_arm(
             if later and densify_step != 0.0:
                 # * An earlier stage has large joint steps still: split them, and keep that when it is free too.
                 again = _unless_end_moved(info, "densify", kept, _densify(
-                    info, kept[0], kept[1], post_scene, joint_collision_fn, post_threshold, densify_step),
+                    info, kept[0], kept[1], post_scene, search_collision_fn, post_threshold, densify_step),
                     end_turns_free)
                 split, split_report = _latest_dense_free(
                     [(f"{report['used']}, densified", again[0], again[1])],
@@ -1934,6 +1938,17 @@ def plan_constrained_dual_arm(
                 report["wall_s"] = perf_counter() - check_start
             path_poses, path_confs = kept
             info["path_poses"] = path_poses
+        if joint_collision_fn is not None and path_confs is not None and len(stages) > 1:
+            # * The rows the steps after the search left, checked by compas_fab as the found path was.
+            check_start = perf_counter()
+            hit = next((index for index, conf in enumerate(path_confs) if joint_collision_fn(conf)), None)
+            info["post_check"] = {"ok": hit is None, "n_waypoints": len(path_confs),
+                                  "wall_s": perf_counter() - check_start}
+            if hit is not None:
+                info["post_check"].update(waypoint=hit, pairs=joint_collision_fn.explain(path_confs[hit]))
+                info["failure_reason"] = "post_path_collision"
+                planner.set_robot_cell_state(start_state)
+                return None, info
 
     # Restore: WorldSaver already rewound the pybullet world; this re-syncs
     # cfab's Python-side cache to start_state (the RRT's last collision check

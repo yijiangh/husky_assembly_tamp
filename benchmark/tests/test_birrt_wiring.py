@@ -303,6 +303,19 @@ def test_the_strict_contacts_plan_keeps_a_refusal_for_the_ends_solutions_or_whol
     assert info["strict_contacts"] == {"allowances_removed": 1}
 
 
+def test_compas_fab_checks_the_rows_the_steps_after_the_search_left(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)
+    confs, info = wiring.plan(pinned=True)
+    assert len(confs) == 3 and info["post_check"]["ok"] and info["post_check"]["n_waypoints"] == 3
+    # A row only the smoothed path has, which the check refuses: the plan fails, naming the row.
+    wiring.colliding = [np.full(12, 0.65)]
+    confs, info = wiring.plan(pinned=True)
+    assert confs is None and info["failure_reason"] == "post_path_collision"
+    assert info["final_check"]["ok"] and info["post_check"]["waypoint"] == 1
+    assert info["post_check"]["pairs"] == [("bar", "mate")]
+
+
 def test_the_compas_fab_check_leaves_the_state_it_was_given_unchanged():
     template = RobotCellState(Frame.worldXY(), Configuration.from_revolute_values([0.5] * 12, joint_names=NAMES),
                               {}, {})

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import os
+import time
 from contextlib import contextmanager
 from itertools import count
 from types import SimpleNamespace
@@ -459,6 +460,48 @@ def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_proce
     assert [label for label, _got in drive.taken[:6]] == [f"v{n}" for n in range(6)]
     assert [got is None for _label, got in drive.taken[:6]] == [True, False, False, False, True, False]
     assert all(got[0] == label and got[1] != os.getpid() for label, got in drive.taken[:6] if got is not None)
+
+
+@pytest.mark.parametrize("call, words, timed_out", [
+    (lambda: 1 / 0, "ZeroDivisionError: division by zero (File ", False),  # an error in the child
+    (lambda: (lambda: 0), "Can't pickle", False),  # a result that does not pickle
+    (lambda: os._exit(3), "it ended without an answer", False),  # a child that died
+    (lambda: time.sleep(60), "no answer within 0 s, ended", True),  # a child that hangs
+])
+def test_a_forked_copy_that_gives_no_answer_says_why_in_a_line(call, words, timed_out):
+    lines = []
+    child = carry_search._Child(call, 0.3, lines.append)
+    began = time.monotonic()
+    assert child.result() is None and child.timed_out == timed_out and child.pid == 0
+    assert time.monotonic() - began < 5.0
+    assert len(lines) == 1 and "\n" not in lines[0] and words in lines[0], lines
+    assert carry_search._Child(lambda: [1, 2], 5.0, lines.append).result() == [1, 2] and len(lines) == 1
+
+
+@pytest.mark.parametrize("hangs", [True, False])
+def test_a_pair_whose_forked_search_hangs_is_dropped_and_one_that_fails_is_searched_here(monkeypatch, hangs):
+    carry = Carry(monkeypatch, {"listed": [start("a"), start("b", pose=1), start("c", pose=2)]})
+    carry.connects = {"c": 0.2}
+    here, search = os.getpid(), carry.search
+
+    def failing(planner, start_conf, **options):
+        if os.getpid() != here and carry.label_of(start_conf) == "b":
+            if hangs:
+                time.sleep(60)
+            raise RuntimeError("the search broke")
+        return search(planner, start_conf, **options)
+
+    monkeypatch.setattr(api, "plan_constrained_dual_arm", failing)
+    monkeypatch.setattr(carry_search, "CHILD_ALLOWANCE_S", 0.3)
+    lines = []
+    confs, info = carry.plan(processes=3, pair_times=(0.2,), log=lines.append)
+    record = info["carry_search"]
+    assert confs is not None and record["start"]["label"] == "c"
+    # A hung search is not counted and not searched again; a failed one was searched here.
+    assert record["searches"] == (2 if hangs else 3)
+    assert ("b", 0.2) in carry.searched or hangs
+    said = [line for line in lines if "a forked copy gave no answer" in line]
+    assert len(said) == 1 and ("no answer within" if hangs else "RuntimeError: the search broke") in said[0]
 
 
 def test_the_next_class_gets_its_turn_only_when_a_class_gives_no_carry(monkeypatch):

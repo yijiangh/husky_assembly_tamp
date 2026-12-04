@@ -114,6 +114,8 @@ DEFAULT_MAX_ITERATIONS = 2000
 DEFAULT_MAX_ATTEMPTS = 5
 # The role name the planner API and the plots use for the bar carry.
 CARRY_ROLE = "M1"
+# The most --processes: each forked copy holds a whole planner, and the lab PC also runs a simulation.
+MAX_PROCESSES = 4
 
 
 # -----------------------------------------------------------------------------
@@ -708,7 +710,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--processes", type=int, default=1,
                         help="with --starts-file: a round's next pairs searched at a time, and the drive in's next "
                              "poses, each other than the first in a forked copy of this process (1: one after the "
-                             "other)")
+                             f"other; at most {MAX_PROCESSES}; not with --gui)")
     parser.add_argument("--class-order", default=",".join(CLASS_ORDER),
                         help="with --starts-file: the classes of loading poses, most wanted first; 'any' for no "
                              "preference (all classes as one)")
@@ -795,6 +797,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.starts_file and (by_roadmap or args.start_from or args.goal != "frames"):
         print("[X] --starts-file is for the BiRRT with --goal frames and without --start-from.")
         return 1
+    if args.gui and args.processes > 1:
+        print("[X] --gui shows one process's scene: use it with --processes 1.")
+        return 1
+    if args.processes > MAX_PROCESSES:
+        print(f"[!] --processes {args.processes}: at most {MAX_PROCESSES} at a time on this machine, using "
+              f"{MAX_PROCESSES}.")
+        args.processes = MAX_PROCESSES
     try:
         parse_base_shift(args.base_shift)
     except ValueError as exc:

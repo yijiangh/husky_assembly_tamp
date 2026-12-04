@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import os
 import pickle
+import select
 import signal
 import sys
+import traceback
 import zlib
-from time import perf_counter
+from time import monotonic, perf_counter
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -87,6 +89,9 @@ SAME_POSTURE = 1e-4
 SMOOTH_ROWS = 250
 #: Steps of one search: far more than its time limit allows, so the time limit is what ends it.
 SEARCH_ITERATIONS = 1000000
+#: Seconds a forked copy may take beyond its search's time limit (the steps after the search, the checks of the
+#: ends) before it is taken to hang and is ended.
+CHILD_ALLOWANCE_S = 300.0
 #: What became of a class, from least to most progress; the furthest any class got is the plan's failure.
 OUTCOMES = {"no_loading_posture": "carry_no_loading_posture", "no_goal_match": "carry_no_start_on_goal_solutions",
             "no_drive_in": "carry_starts_refused", "no_route": "carry_no_route", "refused": "carry_ends_refused"}
@@ -260,9 +265,14 @@ class _Child:
     """A call running in a forked copy of this process: its planner, worlds and caches as they are at the fork.
 
     ! The call's result must pickle; what the call changes stays in the child.
+
+    Attributes:
+        timed_out (bool): whether :meth:`result` gave up waiting and ended the child.
     """
 
-    def __init__(self, call: Callable[[], Any]) -> None:
+    def __init__(self, call: Callable[[], Any], timeout: float, log: Callable[[str], None]) -> None:
+        """Start ``call`` in a child that :meth:`result` waits for at most ``timeout`` seconds from now."""
+        self.timeout, self.deadline, self.log, self.timed_out = timeout, monotonic() + timeout, log, False
         sys.stdout.flush()
         sys.stderr.flush()
         read, write = os.pipe()
@@ -271,24 +281,50 @@ class _Child:
             code = 1
             try:
                 os.close(read)
+                try:
+                    data = pickle.dumps((True, call()))
+                except BaseException:  # its error text goes to the parent instead
+                    data = pickle.dumps((False, traceback.format_exc()))
                 with os.fdopen(write, "wb") as out:
-                    pickle.dump(call(), out)
+                    out.write(data)
                 code = 0
             finally:
                 sys.stdout.flush()
                 sys.stderr.flush()
                 os._exit(code)
         os.close(write)
-        self._read = os.fdopen(read, "rb")
+        self._read = read
 
     def result(self) -> Any:
-        """Wait for the call's result; None when the child died or its result did not pickle."""
-        try:
-            return pickle.load(self._read)
-        except Exception:  # an empty or cut-off pipe: the caller runs the call itself
+        """Wait for the call's result until the deadline; None, the reason logged in a line, when the call failed,
+        the child died or ran past the deadline (it is then ended), or the child was stopped."""
+        if not self.pid:
             return None
+        data, error = b"", ""
+        try:
+            while True:
+                # Once its answer has begun, the child is done: the rest comes at once.
+                left = None if data else max(0.0, self.deadline - monotonic())
+                if not select.select([self._read], [], [], left)[0]:
+                    self.timed_out, error = True, f"no answer within {self.timeout:.0f} s, ended"
+                    break
+                chunk = os.read(self._read, 1 << 20)
+                if not chunk:
+                    break
+                data += chunk
+            if not error:
+                done, value = pickle.loads(data) if data else (False, "it ended without an answer")
+                if done:
+                    return value
+                lines = [line.strip() for line in str(value).strip().splitlines()]
+                where = [line for line in lines if line.startswith("File ")]
+                error = lines[-1] + (f" ({where[-1]})" if where else "")
+        except Exception as exc:
+            error = f"its answer could not be read: {exc!r}"
         finally:
             self.stop()
+        self.log(f"[carry] a forked copy gave no answer: {error}")
+        return None
 
     def stop(self) -> None:
         """End the child, finished or not."""
@@ -298,7 +334,7 @@ class _Child:
             except ProcessLookupError:
                 pass
             os.waitpid(self.pid, 0)
-            self._read.close()
+            os.close(self._read)
             self.pid = 0
 
 
@@ -436,7 +472,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             time is charged with every search's own. The drive in's searches for the next poses run ahead the same
             way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other. The
             searches get the same seeds as with 1, but their time limits are wall clock: processes side by side
-            share the machine, so a search can still end otherwise.
+            share the machine, so a search can still end otherwise. A forked search that fails is searched here;
+            one still running ``CHILD_ALLOWANCE_S`` past its limit is ended and its pair dropped.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
@@ -567,7 +604,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             ahead.pop(key).stop()
         for key, conf in list(wanted.items())[1:]:
             if key not in ahead:
-                ahead[key] = _Child(lambda conf=conf: checker.search(conf, limit))
+                # A drive search takes up to about twice its time limit.
+                ahead[key] = _Child(lambda conf=conf: checker.search(conf, limit),
+                                    2.0 * (limit or float(checker.time_limit)) + CHILD_ALLOWANCE_S, log)
                 checker.expect(conf, ahead[key].result)
 
     def ask(name: str, count: int, again: bool = False) -> None:
@@ -633,8 +672,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def search_together(batch: List[Dict[str, Any]], limits: List[float], seeds: List[int]):
         """The searches of some pairs at the same time, the first here and each other in a forked child; yields per
-        pair, in order, its :func:`search` result and how long it took, a child's timings and answers taken over.
-        Stopping early ends the children still running."""
+        pair, in order, its :func:`search` result (None for a child that hung) and how long it took, a child's
+        timings and answers taken over. A child that failed is searched here instead. Stopping early ends the
+        children still running."""
         drive_ahead([])  # the processes are the searches' now
 
         def in_child(pair, limit, seed):
@@ -644,14 +684,17 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             return (result, perf_counter() - began, {key: timings[key] - times[key] for key in times},
                     asked, (goal_verdict.learned(), start_verdict.learned()))
 
-        children = [_Child(lambda pair=pair, limit=limit, seed=seed: in_child(pair, limit, seed))
-                    for pair, limit, seed in list(zip(batch, limits, seeds))[1:]]
+        children = [_Child(lambda pair=pair, limit=limit, seed=seed: in_child(pair, limit, seed),
+                           limit + CHILD_ALLOWANCE_S, log) for pair, limit, seed in list(zip(batch, limits, seeds))[1:]]
         try:
             began = perf_counter()
             yield search(batch[0], limits[0], seeds[0]), perf_counter() - began
             for child, pair, limit, seed in zip(children, batch[1:], limits[1:], seeds[1:]):
                 answer = child.result()
-                if answer is None:  # the child died: searched here instead
+                if answer is None and child.timed_out:
+                    yield None, 0.0
+                    continue
+                if answer is None:  # the child failed: searched here instead
                     began = perf_counter()
                     yield search(pair, limit, seed), perf_counter() - began
                     continue
@@ -771,7 +814,11 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 began, took_all = perf_counter(), 0.0
                 results = (search_together(batch, limits, [pair_seed(seed, pair, done) for pair in batch]) if batch
                            else iter(()))
-                for pair, ((confs, found, marks), took) in zip(batch, results):
+                for pair, (result, took) in zip(batch, results):
+                    if result is None:  # its child hung: as if not searched, and not searched again
+                        pair["dropped"] = True
+                        continue
+                    confs, found, marks = result
                     # The steps after a found path come on top of the class's search time, also when they fail it.
                     took_all += took - marks["post_s"]
                     if pair.get("dropped"):  # by a result before it in the batch: as if not searched

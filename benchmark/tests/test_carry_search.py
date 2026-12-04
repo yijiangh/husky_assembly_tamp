@@ -203,7 +203,8 @@ class Carry:
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
             ("goal posture", index) for one asked about before a search.
-        seeds_file: when set, each search adds a line "label seed" to this file.
+        seeds_file: when set, each search adds a line "label seed searches" to this file, the last how many
+            searches made the goal tree it was handed (0 for none).
     """
 
     def __init__(self, monkeypatch, tiers=None):
@@ -260,7 +261,7 @@ class Carry:
         self.searched.append((label, max_time))
         if self.seeds_file is not None:  # a file, so the searches in forked children are kept too
             with open(self.seeds_file, "a") as out:
-                out.write(f"{label} {options['random_seed']}\n")
+                out.write(f"{label} {options['random_seed']} {(options['goal_tree'] or {}).get('searches', 0)}\n")
         assert options["goal_turns_free"] and not options["floor"] and not options["strict_contacts"]
         # The smoothing is ended by its rows, not by the clock: the same on any machine.
         assert options["smooth_max_time"] is None and options["smooth_max_rows"] == carry_search.SMOOTH_ROWS
@@ -438,7 +439,7 @@ def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_
         assert info["carry_search"]["start"]["label"] == "w"
         out = {}  # per label, the seeds its searches were handed, in order
         for line in carry.seeds_file.read_text().split("\n")[:-1]:
-            label, seed = line.split()
+            label, seed = line.split()[:2]
             out.setdefault(label, []).append(int(seed))
         return out
 
@@ -446,6 +447,30 @@ def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_
     assert sorted(in_turn) == ["w", "x", "y"] and sorted(side_by_side) == ["w", "x", "y", "z"]
     assert all(side_by_side[label] == got for label, got in in_turn.items())
     assert len({got[0] for got in side_by_side.values()}) == 4
+
+
+def test_searches_side_by_side_to_a_stuck_goal_posture_get_its_goal_tree_as_when_searched_in_turn(monkeypatch,
+                                                                                                    tmp_path):
+    # "a", "b" and "c" pair with both goal postures; the nearer one is stuck: its second search grows on from the
+    # first's goal tree and gets it no farther, which closes it.
+    listed = [start("a"), start("b", pose=1), start("c", pose=2)]
+
+    def plan(processes: int):
+        carry = Carry(monkeypatch, {"listed": listed})
+        carry.goals, carry.stuck, carry.connects = [POSTURE + 0.1, POSTURE + 0.12], {0}, {"c": 3.0}
+        carry.seeds_file = tmp_path / f"searches_{processes}"
+        confs, info = carry.plan(processes=processes, random_seed=5)
+        record = info["carry_search"]
+        searches = carry.seeds_file.read_text().split("\n")[:-1]
+        return ({line.split()[0] + line.split()[2] for line in searches}, len(searches), record["start"],
+                record["searches"], [list(conf) for conf in confs])
+
+    in_turn, side_by_side = plan(1), plan(3)
+    assert in_turn[2:] == side_by_side[2:] and in_turn[3] == in_turn[1] == 5
+    # In turn, only "b" is handed a tree. Side by side "b" is searched next to "a" without it, and then again with
+    # it, as "c" is after "b"; those searches do not count.
+    assert in_turn[0] == {"a0", "b0", "b1", "c0"} and side_by_side[0] == in_turn[0] | {"c1"}
+    assert side_by_side[1] > side_by_side[3]
 
 
 @pytest.mark.parametrize("connects", [{"b2": 3.0, "c": 3.0}, {"b2": 3.0}])

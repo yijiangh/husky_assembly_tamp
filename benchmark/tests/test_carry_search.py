@@ -521,9 +521,14 @@ def test_a_pair_whose_forked_search_hangs_is_dropped_and_one_that_fails_is_searc
     confs, info = carry.plan(processes=3, pair_times=(0.2,), log=lines.append)
     record = info["carry_search"]
     assert confs is not None and record["start"]["label"] == "c"
-    # A hung search is not counted and not searched again; a failed one was searched here.
+    # A hung search is not counted and not searched again, but noted, also in its class's text; a failed one was
+    # searched here.
     assert record["searches"] == (2 if hangs else 3)
     assert ("b", 0.2) in carry.searched or hangs
+    tried = record["classes"]["horizontal/vertical/back"]
+    text = carry_search.class_text({**tried, "outcome": "no_route"})
+    assert tried["hung"] == int(hangs) and ("1 more gave no answer, every other pair had all its rounds" in text
+                                            if hangs else text.endswith("every pair had all its rounds"))
     said = [line for line in lines if "a forked copy gave no answer" in line]
     assert len(said) == 1 and ("no answer within" if hangs else "RuntimeError: the search broke") in said[0]
 

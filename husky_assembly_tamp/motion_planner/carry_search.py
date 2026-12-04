@@ -483,8 +483,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         of the search that made it, with ``carry_search``: ``goal`` (branch pairs and free postures), ``classes``
         (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
         all free ones of a tier that has none), pairs, ``drive_in`` per pose asked about (``timed_out``
-        when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, seconds
-        and ``outcome``: ``carry`` or a key of ``OUTCOMES``), ``picked_because``,
+        when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
+        (searches whose forked copy gave no answer), seconds and ``outcome``: ``carry`` or a key of ``OUTCOMES``), ``picked_because``,
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
@@ -561,7 +561,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         tiers = [(tier, [pose for pose in poses if pose["carry"] in carries]) for tier, poses in tiers]
         tried = {"poses": 0, "start_postures": 0, "pairs": 0, "drive_in": [], "drive_passed": 0, "searches": 0,
                  "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [], "seconds": 0.0,
-                 "timed_out": False, "outcome": None}
+                 "timed_out": False, "hung": 0, "outcome": None}
         record["classes"]["/".join(carries)] = tried
         # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
         # of time; pairs: the ranked pairs of the poses the drive in took.
@@ -818,6 +818,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 for pair, (result, took) in zip(batch, results):
                     if result is None:  # its child hung: as if not searched, and not searched again
                         pair["dropped"] = True
+                        tried["hung"] += 1
                         continue
                     confs, found, marks = result
                     # The steps after a found path come on top of the class's search time, also when they fail it.
@@ -885,7 +886,9 @@ def class_text(tried: Dict[str, Any]) -> str:
         return (f"the drive in took none of the {poses} loading pose(s) asked about, {late} of them refused for "
                 f"lack of time only, not proven ({reasons(refused)})")
     spent = (f"{tried['searches']} search(es) in {tried['seconds']:.0f} s, "
-             + ("its time ran out" if tried["timed_out"] else "every pair had all its rounds"))
+             + (f"{tried['hung']} more gave no answer, " if tried["hung"] else "")
+             + ("its time ran out" if tried["timed_out"] else "every other pair had all its rounds" if tried["hung"]
+                else "every pair had all its rounds"))
     if outcome == "no_route":
         return f"no search connected: {spent}"
     texts = (("goals_rejected", "end posture(s) refused by the follow-on check"),

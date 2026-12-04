@@ -186,6 +186,7 @@ class Settings:
         narrow_margin: Where nothing keeps `margin`, keep at least this far, metres; at most `margin`.
         time_limit: Seconds per search direction: the first gives up this long after `plan` started, the second
             twice as long after it, each FINISH_RESERVE earlier.
+        second_limit: Seconds the second direction gets after the first gave up; None: `time_limit`.
     """
 
     # * Cindy's turning-centre offset, from crl-husky `crl_husky/config/base_models/cindy_tiles.yaml`.
@@ -199,6 +200,9 @@ class Settings:
     # ! Not in the monitor: a direction that tried every pose it can reach ends the plan, the other way is not
     #   searched (EXHAUSTED). For a yes-or-no question asked many times; False plans as the monitor does.
     one_way_no: bool = False
+    # ! Not in the monitor either: for the same question, where the second direction seldom finds what the first
+    #   did not.
+    second_limit: float | None = None
 
 
 def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, settings: Settings = Settings(),
@@ -234,8 +238,9 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
     reasons = []
     for k, backwards in enumerate((backwards_first, not backwards_first)):
         debug.note(f"search {'back from the target' if backwards else 'from the start'}")
+        second = settings.time_limit if settings.second_limit is None else settings.second_limit
         result = _plan_one(world, own, start, goal, abort, settings, debug,
-                           started + settings.time_limit * (k + 1) - FINISH_RESERVE, backwards)
+                           started + settings.time_limit - FINISH_RESERVE + k * second, backwards)
         if result.path is not None or abort.is_set():
             return PlanResult(result.path, result.reason, time.time() - started, direct=result.direct)
         reasons.append(f"{'back from the target' if backwards else 'from the start'}: {result.reason}")
@@ -1316,7 +1321,8 @@ def drive_margins(world: PlanningWorld, own: str, start, goal, margin: float) ->
 
 
 def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE_PLAN_DISTANCE,
-               time_limit: float = 8.0, one_way_no: bool = True) -> PlanResult[np.ndarray]:
+               time_limit: float = 8.0, one_way_no: bool = True,
+               second_limit: float | None = None) -> PlanResult[np.ndarray]:
     """Plan a collision-free base path from start to goal (x, y, yaw), the robot's arms and what it holds as synced.
 
     The monitor's live planning without its `roomier_goal`: the goal is planned to exactly as given.
@@ -1331,6 +1337,7 @@ def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE
         time_limit: `Settings.time_limit`, seconds: with both directions searched, "no path" takes up to about
             twice this.
         one_way_no: `Settings.one_way_no`: a direction that tried every pose it can reach answers for both.
+        second_limit: `Settings.second_limit`: seconds for the second direction; None: `time_limit`.
 
     Returns:
         PlanResult[np.ndarray]: The path's waypoints (x, y, yaw), shape (N, 3), yaw unwrapped; or why there is none.
@@ -1338,4 +1345,5 @@ def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE
     narrow, close = drive_margins(world, own, start, goal, margin)
     with world.keeping(own, narrow, close):
         return plan(world, own, start, goal, threading.Event(),
-                    Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no))
+                    Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no,
+                             second_limit=second_limit))

@@ -32,6 +32,9 @@ OVERHEAD = CLEARANCE_LIMIT
 SAME_POSTURE = 1e-4
 #: How the search words a direction that ran out of time (`base_planner.lattice._search`).
 TIMED_OUT = "no path found in"
+#: Seconds the search's second direction gets: a drive the first direction did not find, it seldom finds; the first
+#: gets the rest of the time limit (`lattice.Settings.second_limit`).
+SECOND_DIRECTION_S = 2.0
 
 
 class DriveIn:
@@ -50,7 +53,7 @@ class DriveIn:
     """
 
     def __init__(self, process, bar_id: str, joint_names_12: Sequence[str], station: Sequence[float], base=None,
-                 margin: float = BASE_PLAN_DISTANCE, time_limit: float = 8.0,
+                 margin: float = BASE_PLAN_DISTANCE, time_limit: float = 10.0,
                  log: Optional[Callable[[str], None]] = None) -> None:
         """Build the scene of the bar's carry as the drive sees it; the world opens with the first question.
 
@@ -61,7 +64,8 @@ class DriveIn:
             station: (x, y, yaw) of the robot's base at the station, metres and radians, world frame.
             base: The acting robot's base at the carry, if not the planned one.
             margin: Keep this far from everything where the drive can, metres (`base_planner.lattice.plan_drive`).
-            time_limit: The search's time limit, seconds; a refusal for lack of time takes up to about twice it.
+            time_limit: The search's time limit, seconds: its first direction gets this less the search's finish
+                reserve (3 s), the second `SECOND_DIRECTION_S` more.
             log: Gets a line per answer.
         """
         self.names, self.log = list(joint_names_12), log
@@ -162,7 +166,8 @@ class DriveIn:
         """
         self._sync(conf12)
         return plan_drive(self.world, self.robot, self.station, self.goal, self.margin,
-                          self.time_limit if time_limit is None else float(time_limit))
+                          self.time_limit if time_limit is None else float(time_limit),
+                          second_limit=SECOND_DIRECTION_S)
 
     def expect(self, conf12: Sequence[float], result: Callable[[], Any]) -> None:
         """Say that a posture's search runs elsewhere: its answer calls `result` for what `search` returned there
@@ -197,7 +202,8 @@ class DriveIn:
         ahead = self._ahead.pop(_key(conf12), None)
         result = ahead() if ahead is not None else None
         if result is None:
-            result = plan_drive(world, robot, self.station, self.goal, self.margin, self.time_limit)
+            result = plan_drive(world, robot, self.station, self.goal, self.margin, self.time_limit,
+                                second_limit=SECOND_DIRECTION_S)
         if result.path is None:
             return f"no drive path from the station: {result.reason}", TIMED_OUT in result.reason
         self._paths.append((result.path, result.direct))

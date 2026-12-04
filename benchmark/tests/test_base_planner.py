@@ -227,6 +227,23 @@ def test_drive_in_refuses_a_bar_inside_a_post_at_the_station_at_once(monkeypatch
         drive.close()
 
 
+@pytest.mark.parametrize("second_limit, second", [(None, 10.0), (2.0, 2.0)])
+def test_the_second_direction_gets_its_own_time_after_the_first(monkeypatch, second_limit, second):
+    """The first direction ends ``time_limit`` less the finish reserve after the start, the second ``second_limit``
+    later (``time_limit`` when None)."""
+    from husky_assembly_tamp.base_planner import lattice
+    from husky_assembly_tamp.base_planner.support import PlanResult
+
+    deadlines = []
+    monkeypatch.setattr(lattice, "_plan_one", lambda *args: deadlines.append(args[7]) or PlanResult(None, "no", 0.0))
+    world = SimpleNamespace(hit_by=lambda own, pose, margin: None, clearance=lambda own, poses: [1.0])
+    began = lattice.time.time()
+    lattice.plan(world, ROBOT, START, GOAL, lattice.threading.Event(),
+                 lattice.Settings(time_limit=10.0, second_limit=second_limit))
+    assert deadlines[0] - began == pytest.approx(10.0 - lattice.FINISH_RESERVE, abs=0.5)
+    assert deadlines[1] - deadlines[0] == pytest.approx(second)
+
+
 def test_drive_in_records_a_search_out_of_time_as_such(monkeypatch, model):
     """With no time to search, the bar held across is refused as a time-out, not as proven impossible."""
     drive = _drive_in(monkeypatch, model, [POST], time_limit=0.0)

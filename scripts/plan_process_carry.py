@@ -757,9 +757,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="the operator's station, the base pose in the process's world frame: the roadmap "
                              "backend then starts only from loading postures the base can drive in with from there")
     parser.add_argument("--no-drive-in", action="store_true", help="do not check the drive in from the station")
-    parser.add_argument("--drive-time-limit", type=float, default=8.0,
-                        help="time limit of one base search of the drive-in check, seconds (a refusal for lack of "
-                             "time takes up to about twice it)")
+    parser.add_argument("--drive-time-limit", type=float, default=10.0,
+                        help="time limit of one base search of the drive-in check, seconds: its first direction "
+                             "gets this less 3 s, the second 2 s more")
     parser.add_argument("--save-carry", action="store_true",
                         help="with the roadmap backend: also keep the plan next to the roadmap as carry.json, the "
                              "carry the monitor loads the bar for (not with --start-from or --base-shift)")

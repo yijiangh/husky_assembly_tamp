@@ -11,6 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
 
@@ -228,3 +229,13 @@ def test_a_kept_goal_tree_is_grown_on_from_on_the_new_goals_whole_turns(monkeypa
     assert [node.config[0] for node in nodes] == [GOAL[0], (0.9, 0.1, 1.0)]
     # Another posture at the root: nothing is taken over.
     assert len(tree_on([0.5] + [0.0] * 11)[0]) == 1
+
+
+def test_a_tree_already_far_from_its_root_is_not_grown_locally():
+    root = core.TreeNode((GOAL[0], IDENTITY))
+    far = core.TreeNode(((GOAL[0][0] - core.LOCAL_REACH_M, 0.0, 1.0), IDENTITY), parent=root)
+    walked = []
+    grown = core.grow_locally([root, far], np.random.default_rng(0), lambda *walk: walked.append(walk),
+                              core.get_bar_feature_points(), 0.01, 0.025)
+    assert grown == {"walks": 0, "nodes": 0, "reach_m": pytest.approx(core.LOCAL_REACH_M), "out": True}
+    assert not walked

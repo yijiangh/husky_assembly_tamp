@@ -17,8 +17,8 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?). A refused end takes its goal posture out, on any whole turns; from then on a goal
    posture is asked about before the first search to it (about a second each, so not before). A goal posture in
-   a pocket has its goal tree grown out by local walks, search after search on the same tree; one whose tree is
-   not out after ``POCKET_WALKS`` of them gets no more searches either.
+   a pocket has its goal tree grown out by local walks, search after search on the same tree; one whose tree
+   got no farther in ``POCKET_WALKS`` of them gets no more searches either.
 
 A class's searches go in rounds (``PAIR_TIMES``, ``PAIRS_PER_ROUND``): many pairs briefly, then the best few for
 longer, so the wanted class has its long searches too before the next class is tried. The steps after the search
@@ -87,9 +87,10 @@ DRIVE_GIVE_UP = 8
 #: Loading poses refused for lack of time that are asked again, and with how many times the time limit, before a
 #: class is given up for its drive in.
 DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
-#: Local walks of the searches to a goal posture, all together, after which a goal tree still in its pocket
-#: (``core.grow_locally``) is given up: no more searches go to that goal posture.
-POCKET_WALKS = 3000
+#: Local walks (``core.grow_locally``) of the searches to a goal posture that got its goal tree no farther, by
+#: ``POCKET_GAIN_M`` metres from one search to the next, after which the tree is given up as closed in: no more
+#: searches go to that goal posture.
+POCKET_WALKS, POCKET_GAIN_M = 1500, 0.01
 #: Rolls about the bar's axis every listed loading pose is offered with, degrees (``carry.ROLL_STEP_DEG`` apart).
 ROLLS_DEG = tuple(np.arange(-180.0, 180.0, ROLL_STEP_DEG))
 #: Joints closer than this, radians, are the same posture to ``goal_accept`` and ``start_accept``.
@@ -572,7 +573,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     # Per goal posture the follow-on check was asked about (its index in ``goals``): "" when taken, else why not.
     ends: Dict[int, str] = {}
     # Per goal posture whose goal tree was grown locally: ``tree`` (the next search to it grows on from it),
-    # ``walks`` (local walks so far), ``reach_m`` and ``out`` (whether it left its pocket).
+    # ``walks`` (local walks since it last got farther), ``reach_m`` and ``out`` (whether it left its pocket).
     grown: Dict[int, Dict[str, Any]] = {}
 
     def closed(pair: Dict[str, Any]) -> bool:
@@ -805,13 +806,14 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             if local:
                 # The goal tree was grown locally: the next search to this goal posture grows on from the farthest.
                 index = pair["goal_posture"]
-                pocket = grown.setdefault(index, {"walks": 0, "reach_m": -1.0, "out": False})
-                pocket["walks"] += local["walks"]
+                pocket = grown.setdefault(index, {"walks": 0, "reach_m": 0.0, "out": False})
+                farther = local["reach_m"] > pocket["reach_m"] + POCKET_GAIN_M
+                pocket["walks"] = 0 if farther else pocket["walks"] + local["walks"]
                 if local["reach_m"] > pocket["reach_m"]:
                     pocket.update(tree=found["profile"]["tree_b"], reach_m=local["reach_m"], out=local["out"])
                 if closed(pair) and not ends.get(index):
-                    log(f"[carry] goal posture {index}: the goal tree did not leave its pocket in {pocket['walks']} "
-                        f"local walks (it got {pocket['reach_m']:.2f} m far), no more searches go to it")
+                    log(f"[carry] goal posture {index}: the goal tree got no farther than {pocket['reach_m']:.2f} m "
+                        f"in {pocket['walks']} local walks, no more searches go to it")
             if "found" in marks:
                 record["routes_found"] += 1
                 tried["routes_found"] += 1

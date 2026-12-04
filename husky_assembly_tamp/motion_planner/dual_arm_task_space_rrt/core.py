@@ -3763,9 +3763,10 @@ def plan_pose_birrt(
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
 
     A tree is stuck when ``STUCK_WALKS`` of its walks in a row added no node: the other tree then takes every
-    second step. A stuck goal tree is first grown out of its pocket by local walks (:func:`grow_locally`), once;
-    the report is ``debug_tree_out["local_growth"]`` (None without one). ``goal_tree`` is an earlier search's goal
-    tree from the same goal pose (``debug_tree_out["tree_b"]``) to grow on from (:func:`add_kept_tree`).
+    second step. A stuck goal tree still near its root is first grown out of its pocket by local walks
+    (:func:`grow_locally`), once; the report is ``debug_tree_out["local_growth"]`` (None without one).
+    ``goal_tree`` is an earlier search's goal tree from the same goal pose (``debug_tree_out["tree_b"]``) to grow
+    on from (:func:`add_kept_tree`). Kept and locally grown nodes do not count when the smaller tree is picked.
 
     ``sample_fn`` draws the bar pose a tree grows toward, from the search's random source; None draws uniformly in
     the box around the robot (:func:`sample_pose`).
@@ -3893,6 +3894,9 @@ def plan_pose_birrt(
         stopped_on = "max_iterations"
         # Per tree, its walks in a row that added no node.
         missed, local_growth = {"a": 0, "b": 0}, None
+        # The goal tree's nodes that are its way out of a pocket (kept or grown locally): not counted when the
+        # smaller tree is picked to grow, so the start tree is not left to grow alone until it has as many.
+        way_out = len(nodes_b) - 1
 
         for iteration in range(max_iterations):
             total_iterations += 1
@@ -3904,7 +3908,7 @@ def plan_pose_birrt(
             # Convention: TreeA always rooted at start, TreeB at goal. We pick
             # which tree extends first based on size (smaller grows first), but
             # we always retrace the final path as start->goal.
-            grow_a_first = len(nodes_a) <= len(nodes_b)
+            grow_a_first = len(nodes_a) <= len(nodes_b) - way_out
             if missed["a" if grow_a_first else "b"] >= STUCK_WALKS and iteration % 2:
                 grow_a_first = not grow_a_first  # a stuck tree leaves the other every second step
             tree_grow, confs_grow, fvecs_grow = (
@@ -3968,10 +3972,12 @@ def plan_pose_birrt(
                             use_angle_normalization=use_angle_normalization)[1]
                         n_ik_solves += (len(nodes_b) - before) + (0 if reached else 1)
 
-                    local_growth = grow_locally(nodes_b, rng, walk, feature_points, position_res, rotation_res,
-                                                deadline=start_time + max_time)
-                    missed["b"] = 0 if local_growth["out"] else missed["b"]
-                    logger.info(f"birrt: goal tree stuck at step {iteration + 1}, grown locally: {local_growth}")
+                    grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, rotation_res,
+                                         deadline=start_time + max_time)
+                    if grown["walks"]:  # with none the tree was out of any pocket already
+                        local_growth, way_out = grown, way_out + grown["nodes"]
+                        missed["b"] = 0 if grown["out"] else missed["b"]
+                        logger.info(f"birrt: goal tree stuck at step {iteration + 1}, grown locally: {grown}")
                 continue
 
             # Connect: try to extend the other tree all the way to `new_last`.

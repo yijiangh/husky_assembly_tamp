@@ -188,10 +188,6 @@ def test_a_posture_a_forked_child_took_is_asked_here_and_an_answer_here_stays():
 # -----------------------------------------------------------------------------
 
 
-#: Local walks of one search to a goal posture in a pocket (``Carry.stuck``): two searches use up ``POCKET_WALKS``.
-STUCK_WALKS_A_SEARCH = carry_search.POCKET_WALKS // 2
-
-
 class Carry:
     """``plan_carry`` with stand-ins for the scene, the postures and the search; what was searched and asked is kept.
 
@@ -202,8 +198,8 @@ class Carry:
         refuse_start: labels whose loading posture is refused; refuse_goal: indices of the goal postures refused,
             as a path's end and when asked about before a search.
         stuck: indices of the goal postures no search connects to: each search grows its goal tree by
-            ``STUCK_WALKS_A_SEARCH`` local walks and leaves it in its pocket. ``trees``: per search, the goal
-            tree it was handed.
+            ``POCKET_WALKS`` local walks and leaves it in its pocket. ``trees``: per search, the goal tree it was
+            handed.
         drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
             ("goal posture", index) for one asked about before a search.
@@ -273,9 +269,10 @@ class Carry:
         self.trees.append(options["goal_tree"])
         if posture in self.stuck:
             self.now += max_time
-            walks = STUCK_WALKS_A_SEARCH + (options["goal_tree"] or {"walks": 0})["walks"]
-            return None, {"failure_reason": "max_time", "profile": {"tree_b": {"walks": walks}, "local_growth": {
-                "walks": STUCK_WALKS_A_SEARCH, "nodes": 9, "reach_m": 1e-4 * walks, "out": False}}}
+            searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
+            # The first search gets the tree 10 cm far, the later ones a millimetre farther each.
+            return None, {"failure_reason": "max_time", "profile": {"tree_b": {"searches": searches}, "local_growth": {
+                "walks": carry_search.POCKET_WALKS, "nodes": 9, "reach_m": 0.1 + 1e-3 * searches, "out": False}}}
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
             return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
@@ -723,10 +720,10 @@ def test_a_goal_posture_whose_goal_tree_does_not_leave_its_pocket_gets_no_more_s
     carry = Carry(monkeypatch, {"listed": listed})
     carry.goals, carry.stuck, carry.connects = [POSTURE + 0.1, POSTURE + 0.12], {0}, {"c": 3.0}
     confs, info = carry.plan()
-    # Two searches to the nearer goal posture use up its local walks: "c" is searched to the other one only.
+    # The second search to the nearer goal posture gets its tree no farther: "c" is searched to the other one only.
     assert confs is not None and carry.searched == [(label, 3.0) for label in "ababc"]
     # Each search to a goal posture grows on from the tree the one before it left; the other posture has none.
-    assert carry.trees == [None, {"walks": STUCK_WALKS_A_SEARCH}, None, None, None]
+    assert carry.trees == [None, {"searches": 1}, None, None, None]
     # Every goal posture stuck: the class's searches stop, and the next class has none.
     carry = Carry(monkeypatch, {"listed": [start(label, pose, carry="vertical") for pose, label in enumerate("abc")]
                                 + [start("d", pose=3, carry="back")]})

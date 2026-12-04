@@ -271,8 +271,10 @@ class Carry:
             self.now += max_time
             searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
             # The first search gets the tree 10 cm far, the later ones a millimetre farther each.
-            return None, {"failure_reason": "max_time", "profile": {"tree_b": {"searches": searches}, "local_growth": {
-                "walks": carry_search.POCKET_WALKS, "nodes": 9, "reach_m": 0.1 + 1e-3 * searches, "out": False}}}
+            return None, {"failure_reason": "max_time", "profile": {
+                "tree_b": {"searches": searches}, "extend_stop_reasons": {"collision": 5, "seam_whole_turns": 2},
+                "local_growth": {"walks": carry_search.POCKET_WALKS, "nodes": 9, "reach_m": 0.1 + 1e-3 * searches,
+                                 "out": False}}}
         if max_time < self.connects.get(label, np.inf):
             self.now += max_time
             return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
@@ -732,6 +734,8 @@ def test_a_goal_posture_whose_goal_tree_does_not_leave_its_pocket_gets_no_more_s
     assert confs is None and carry.searched == [("a", 3.0), ("b", 3.0)]
     assert info["failure_reason"] == "carry_no_route"
     classes = info["carry_search"]["classes"]
+    # The joins that failed where the trees met are added up over the class's searches.
+    assert classes["vertical"]["seams"] == {"whole_turns": 4} and classes["back"]["seams"] == {}
     stopped = "the goal tree did not leave its pocket"
     assert classes["vertical"]["stopped"] == classes["back"]["stopped"] == stopped
     why = info["carry_search"]["why"]

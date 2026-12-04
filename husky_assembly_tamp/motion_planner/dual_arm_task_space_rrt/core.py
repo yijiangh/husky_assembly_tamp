@@ -3792,7 +3792,8 @@ def plan_pose_birrt(
     ``recorder`` (a :class:`SearchRecorder`) keeps every failed extend and
     connect walk with its cause; the result lands in ``debug_tree_out``
     under ``"attempts"``, next to both trees. Stitch failures (re-solving the
-    seam where the trees meet) are only counted, not recorded.
+    seam where the trees meet) are only counted, not recorded; each also counts how the two trees' joints differ
+    at the seam: ``seam_same_joints`` (within the gate), ``seam_whole_turns`` or ``seam_other_solution``.
     """
     rng = np.random.default_rng(random_seed)
     if sample_fn is None:
@@ -4163,6 +4164,14 @@ def plan_pose_birrt(
                     # pose is the seam), so the rebuilt side runs on into the goal side.
                     rebuilt_start = _stitch_backward(np.asarray(confs_b[id(goal_side_nodes_rev[0])], dtype=float))
                     if rebuilt_start is None:
+                        # Why the trees, met at one bar pose, did not join: how their joints differ there.
+                        apart = confs_b[id(goal_side_nodes_rev[0])] - start_side_confs_raw[-1]
+                        off_turns = apart - 2.0 * np.pi * np.round(apart / (2.0 * np.pi))
+                        gate, still = joint_continuity_threshold_rad, np.zeros_like(apart)
+                        extend_stop_reasons[
+                            "seam_same_joints" if not joint_step_exceeds_threshold(apart, still, gate) else
+                            "seam_whole_turns" if not joint_step_exceeds_threshold(off_turns, still, gate) else
+                            "seam_other_solution"] += 1
                         if max(whole_turn_misses.values(), default=0) >= GOAL_WHOLE_TURN_MISSES:
                             stopped_on = "goal_on_other_whole_turns"
                             break

@@ -68,6 +68,9 @@ def test_a_path_that_would_end_on_another_goal_posture_is_refused(monkeypatch):
     assert poses is None and confs is None
     assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] >= 1
     assert profile["extend_stop_reasons"]["stitch_endpoint_mismatch"] >= 1
+    # Where the trees met their joints were on the two solutions, not whole turns apart.
+    assert profile["extend_stop_reasons"]["seam_other_solution"] >= 1
+    assert "seam_whole_turns" not in profile["extend_stop_reasons"]
 
 
 def test_the_goal_side_is_kept_when_the_start_side_can_be_solved_again_from_the_seam(monkeypatch):
@@ -118,6 +121,8 @@ def test_pinned_goal_joints_whole_turns_off_stop_the_search_with_the_joints_arri
     poses, confs, profile = plan(monkeypatch, start_conf, goal_conf, max_attempts=10)
     assert poses is None and profile["outcome"] == "goal_on_other_whole_turns"
     assert profile["extend_stop_reasons"]["stitch_goal_mismatch"] == core.GOAL_WHOLE_TURN_MISSES
+    # Each time the trees met with their joints a whole turn apart.
+    assert profile["extend_stop_reasons"]["seam_whole_turns"] == core.GOAL_WHOLE_TURN_MISSES
     assert np.allclose(profile["arrives_on"], joints_of(GOAL, -1))
     # Another posture at the goal pose is no whole turn off: that search runs on to its end.
     poses, confs, profile = plan(monkeypatch, start_conf, joints_of(GOAL, 1), max_attempts=10)

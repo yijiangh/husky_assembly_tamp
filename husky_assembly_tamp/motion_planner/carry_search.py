@@ -500,7 +500,9 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
         all free ones of a tier that has none), pairs, ``drive_in`` per pose asked about (``timed_out``
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
-        (searches whose forked copy gave no answer), ``goal_postures_refused`` and ``pairs_left_out`` (the goal
+        (searches whose forked copy gave no answer), ``seams`` (joins that failed where the trees met, by how
+        their joints differed there: ``same_joints``, ``whole_turns``, ``other_solution``),
+        ``goal_postures_refused`` and ``pairs_left_out`` (the goal
         postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended before
         every pair had its rounds: "the goal tree did not leave its pocket"), seconds and ``outcome``: ``carry`` or
         a key of ``OUTCOMES``), ``picked_because``,
@@ -602,7 +604,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         tried = {"poses": 0, "start_postures": 0, "pairs": 0, "drive_in": [], "drive_passed": 0, "searches": 0,
                  "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [], "seconds": 0.0,
                  "timed_out": False, "hung": 0, "goal_postures_refused": [], "pairs_left_out": 0, "stopped": "",
-                 "outcome": None}
+                 "seams": {}, "outcome": None}
         record["classes"]["/".join(carries)] = tried
         # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
         # of time; pairs: the ranked pairs of the poses the drive in took; every: all its pairs.
@@ -802,6 +804,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             tried["searches"] += 1
             what = {key: start[key] for key in ("carry", "label", "source", "tier")}
             reason = str(found.get("failure_reason") or "")
+            for why, count in ((found.get("profile") or {}).get("extend_stop_reasons") or {}).items():
+                if why.startswith("seam_"):
+                    tried["seams"][why[5:]] = tried["seams"].get(why[5:], 0) + count
             local = (found.get("profile") or {}).get("local_growth")
             if local:
                 # The goal tree was grown locally: the next search to this goal posture grows on from the farthest.

@@ -3627,9 +3627,10 @@ STUCK_WALKS = 30
 #: corners, root mean square, metres).
 LOCAL_STEPS, LOCAL_REACH_M = 12, 0.35
 #: Rows a search's local growth may try, per whole second of the search's time limit: a count, so that the growth
-#: ends the same on any machine. About half of what the lab PC checks in that time (~250 rows a second). Whole
-#: seconds, as a search given the rest of its class's time has a limit that differs by the clock, a little.
-LOCAL_ROWS_PER_S = 120.0
+#: ends the same on any machine. The lab PC checks 215 to 290 rows a second: with 120 a second B43's goal tree got
+#: too little growth for a vertical carry on one seed of three. Whole seconds, as a search given the rest of its
+#: class's time has a limit that differs by the clock, a little.
+LOCAL_ROWS_PER_S = 150.0
 
 
 def local_target(rng: np.random.Generator, pose: PoseLike, position_res: float, rotation_res: float) -> PoseLike:

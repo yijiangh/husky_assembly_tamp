@@ -53,7 +53,19 @@ def test_a_fixed_start_at_a_limit_is_reported_with_the_roomier_turn():
     assert found["joint_9"]["roomier_turn_deg"] == pytest.approx(np.degrees(start[9]) + 360.0)
     assert found["joint_2"]["roomier_turn_deg"] is None
     assert api._near_limits(np.zeros(12), names) == []
+
     # The picked goal's turns: the wrist moves a whole turn, the rest stays.
     moved = api._on_roomiest_turns(start)
     assert moved[9] == pytest.approx(start[9] + 2.0 * np.pi)
     assert np.array_equal(np.delete(moved, 9), np.delete(start, 9))
+
+
+def test_a_paths_least_room_to_a_joint_limit_is_found_along_all_its_rows():
+    names = [f"joint_{i}" for i in range(12)]
+    path = np.zeros((5, 12))
+    path[3, 5] = joint_limits("left")[5][1] - 1.3 * DEG  # the left wrist_3 passes its upper limit in the middle
+    room = api._least_room(path, names)
+    assert (room["joint"], room["row"], room["near"]) == ("joint_5", 3, True)
+    assert room["room_deg"] == pytest.approx(1.3)
+    assert room["value_deg"] == pytest.approx(np.degrees(joint_limits("left")[5][1]) - 1.3)
+    assert not api._least_room(np.zeros((5, 12)), names)["near"]

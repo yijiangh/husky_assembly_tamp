@@ -2003,6 +2003,17 @@ def plan_constrained_dual_arm(
     return [np.asarray(q, dtype=float) for q in path_confs], info
 
 
+def _least_room(confs, joint_names_12) -> Dict[str, Any]:
+    """Where a path comes closest to a joint limit: ``joint``, ``row``, ``value_deg``, ``room_deg``, and ``near``
+    (whether that is under ``NEAR_LIMIT_WARN_RAD``). Reported only: such a path is not refused."""
+    path = np.asarray(confs, dtype=float)
+    limits = np.array([limit for arm in ssik_ik.ARM_SLICE for limit in joint_limits(arm)], dtype=float)
+    room = np.minimum(path - limits[:, 0], limits[:, 1] - path)
+    row, index = np.unravel_index(int(np.argmin(room)), room.shape)
+    return {"joint": joint_names_12[index], "row": int(row), "value_deg": float(np.degrees(path[row, index])),
+            "room_deg": float(np.degrees(room[row, index])), "near": bool(room[row, index] < NEAR_LIMIT_WARN_RAD)}
+
+
 def _record_path_end(info: Dict[str, Any], end, goal_conf_arr, joint_names_12, turns_free: bool) -> None:
     """Record where a found path ends against the goal joints planned to.
 

@@ -347,6 +347,8 @@ def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_take
     assert record["start"]["label"] == "b" and record["start"]["carry"] == "horizontal"
     assert np.allclose(info["derived_start_conf"], carry.tiers["listed"][1]["conf"])
     assert info["planner"] == "birrt_carry"
+    # Where the carry's path comes closest to a joint limit, here at one of its two ends.
+    assert info["path_least_room"]["row"] in (0, 1) and not info["path_least_room"]["near"]
     assert info["strict_contacts"] == {"allowances_removed": 1}
     # The time of each part: two drive-in checks, a failed search of 3 s and one of 1 s, the end's check, the rest.
     assert record["timings"] == pytest.approx({"enumerate_s": 0.0, "drive_in_s": 8.0, "drive_first_s": 8.0,

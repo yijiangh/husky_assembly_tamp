@@ -510,7 +510,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         a key of ``OUTCOMES``), ``picked_because``,
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
-        posture). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
+        posture), and with ``path_least_room``: where the path comes closest to a joint limit (``joint``, ``row``,
+        ``value_deg``, ``room_deg``, and ``near`` when under ``api.NEAR_LIMIT_WARN_RAD``; reported only). Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
         got (``OUTCOMES``; ``carry_goals_refused``, ``carry_starts_refused`` or ``carry_post_failed`` when all
         found paths failed the same way), and ``carry_search["why"]`` says it class by class.
     """
@@ -947,7 +948,12 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             log(f"[carry] carry found from {record['start']['label']} ({record['start']['carry']}) after "
                 f"{record['searches']} search(es): {record['picked_because']}")
             finish_times()
-            return result[0], {**result[1], **info, "derived_start_conf": [float(v) for v in result[0][0]]}
+            room = api._least_room(result[0], names)
+            if room["near"]:
+                log(f"[carry] the path passes {room['room_deg']:.1f} deg from a limit of {room['joint']}, at row "
+                    f"{room['row']}")
+            return result[0], {**result[1], **info, "derived_start_conf": [float(v) for v in result[0][0]],
+                               "path_least_room": room}
         refused = sorted({pair["goal_posture"] for pair in classes[name]["every"] if ends.get(pair["goal_posture"])})
         tried["goal_postures_refused"] = [{"goal_posture": posture, "reason": ends[posture]} for posture in refused]
         tried["pairs_left_out"] = sum(1 for pair in classes[name]["every"] if ends.get(pair["goal_posture"]))

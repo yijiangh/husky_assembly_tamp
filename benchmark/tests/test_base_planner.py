@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import math
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from scaffolding_assembly_core.robot import RobotObject, robot_model  # noqa: E4
 from scaffolding_assembly_core.scene import Attachment, Body, Scene  # noqa: E402
 
 import husky_assembly_tamp.base_planner as base_planner  # noqa: E402
+from husky_assembly_tamp.base_planner import follow, lattice  # noqa: E402
 from husky_assembly_tamp.base_planner.lattice import NARROW_MARGIN, plan_drive  # noqa: E402
 from husky_assembly_tamp.base_planner.path import densify  # noqa: E402
 from husky_assembly_tamp.base_planner.world import PlanningWorld  # noqa: E402
@@ -60,6 +62,10 @@ POST = Body("test/post", box_geometry((0.1, 0.1, 2.0)), Pose((-1.0, 1.1, 1.0)), 
 POST_IN_BAR = Body("test/post", box_geometry((0.1, 0.1, 2.0)), Pose((0.0, 1.0, 1.0)), label="post")
 #: Time limit of a search that should find its way, seconds: far more than the second or two it takes.
 LIMIT = 20.0
+#: A follower model for the faked simulation (`_follower_off_by`): only its xICR is read.
+FOLLOWER = {"xICR": -0.0171}
+#: The bar turned 36 degrees off the line of the drive: its ends reach 0.7 m to either side, 0.35 m short of POST.
+SLANTED = [math.pi / 2.0 - 0.623]
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -107,6 +113,21 @@ def _drive_in(monkeypatch, model, bodies, **options) -> DriveIn:
     monkeypatch.setattr(drive_in, "carry_scene",
                         lambda process, bar_id, base=None: (scene, SimpleNamespace(robot=ROBOT), None))
     return DriveIn(None, "B1", JOINTS, START, **options)
+
+
+def _follower_off_by(monkeypatch, sideways: float) -> list:
+    """Fake the follower's simulation: with the low xICR the base drives the waypoints `sideways` metres to the
+    north, with the others the waypoints themselves. Returns the list that gets the waypoints of each simulation."""
+    calls = []
+
+    def simulated(poses, model, spread):
+        calls.append(poses)
+        low, high = follow.xicr_range(model["xICR"], spread)
+        return [(low, np.array(poses) + (0.0, sideways, 0.0), ""), (model["xICR"], np.array(poses), ""),
+                (high, np.array(poses), "")]
+
+    monkeypatch.setattr(lattice, "simulated", simulated)
+    return calls
 
 
 def _assert_drives_clear(world: PlanningWorld, path: np.ndarray) -> None:
@@ -159,8 +180,96 @@ def test_start_inside_a_post_is_refused_at_once(world, model):
 
 
 # -----------------------------------------------------------------------------
+# * The path as followed
+# -----------------------------------------------------------------------------
+
+
+def test_a_path_the_follower_drives_into_a_post_with_the_low_xicr_is_refused_in_the_monitors_words(
+        monkeypatch, world, model):
+    """The planned line passes the post; the follower, 0.8 m off it with the low xICR, does not. Spread 0 and no
+    follower model keep the answer as planned."""
+    _follower_off_by(monkeypatch, 0.8)
+    world.sync(_scene(model, [POST]))
+    result = plan_drive(world, ROBOT, START, GOAL, time_limit=LIMIT, follower=FOLLOWER)
+    assert result.path is None and result.traces is None
+    assert "the path as followed hits post with xICR -0.067 m at (" in result.reason
+    refused = result.follow["refused"][0]
+    assert (refused["x_icr"], refused["what"]) == (pytest.approx(-0.0671), "hits post")
+    assert refused["at"][1] == pytest.approx(0.8)
+    assert result.follow["x_icrs"] == pytest.approx([-0.0671, -0.0171, 0.0329])
+    for options in ({"follower": FOLLOWER, "x_icr_spread": 0.0}, {}):
+        planned = plan_drive(world, ROBOT, START, GOAL, **options)
+        assert planned.direct and planned.traces is None and planned.follow["x_icrs"] == []
+
+
+def test_the_follower_simulated_drives_a_free_turn_at_three_xicrs_and_gives_up_far_off_its_model(world, model):
+    """crl_husky's follower ends at the goal with the true xICR at its model's and 5 cm either side; 30 cm off, it
+    circles, and the path is refused in the monitor's words."""
+    pytest.importorskip("crl_husky.follow_sim", reason="needs crl_husky")
+    cindy, why = follow.robot_model("robots/cindy")
+    assert cindy is not None, why
+    goal = (-1.2, -1.6, -math.pi / 2.0)
+    world.sync(_scene(model))
+    result = plan_drive(world, ROBOT, START, goal, follower=cindy)
+    assert result.path is not None, result.reason
+    assert [x_icr for x_icr, _trace in result.traces] == pytest.approx([cindy["xICR"] - 0.05, cindy["xICR"],
+                                                                        cindy["xICR"] + 0.05])
+    for _x_icr, trace in result.traces:
+        np.testing.assert_allclose(trace[-1][:2], goal[:2], atol=0.02)
+    assert result.follow["simulate_s"] > 0.0 and result.follow["refused"] == []
+    refused = plan_drive(world, ROBOT, START, goal, time_limit=LIMIT, follower=cindy, x_icr_spread=0.3)
+    assert refused.path is None and "the path as followed does not finish (" in refused.reason
+    assert f"with xICR {cindy['xICR'] - 0.3:+.3f} m at (" in refused.reason
+
+
+# -----------------------------------------------------------------------------
 # * The drive-in check (DriveIn)
 # -----------------------------------------------------------------------------
+
+
+def test_drive_in_checks_a_reused_path_as_followed_without_simulating_it_again(monkeypatch, model):
+    """A path's traces are kept: another posture is checked along them, and one that hits only there is refused."""
+    calls = _follower_off_by(monkeypatch, 0.3)
+    drive = _drive_in(monkeypatch, model, [POST], follower=FOLLOWER, time_limit=LIMIT)
+    try:
+        assert drive.followed and drive(ALONG) == "" and len(calls) == 1
+        assert drive([ALONG[0] + 0.01]) == "" and (drive.reused, len(calls)) == (1, 1)
+        # * The slanted bar passes the post on the planned line, 0.35 m clear, but not 0.3 m off it.
+        answer = drive(SLANTED)
+        assert "the path as followed hits post with xICR -0.067 m at (" in answer
+        summary = drive.summary(ALONG)
+        assert (summary["followed"], summary["not_followed"], summary["x_icr_spread"]) == (True, "", 0.05)
+        assert summary["follow"]["x_icrs"] == pytest.approx([-0.0671, -0.0171, 0.0329])
+        assert summary["follow"]["reuses_refused"] == 1 and summary["follow"]["paths_refused"] >= 1
+        assert summary["follow"]["trace_check_s"] > 0.0
+        (refused,) = summary["refused"]
+        assert refused["as_followed"][0]["what"] == "hits post" and refused["as_followed"][0]["x_icr"] < -0.06
+    finally:
+        drive.close()
+    # * Spread 0: the slanted bar drives, as planned.
+    drive = _drive_in(monkeypatch, model, [POST], follower=FOLLOWER, x_icr_spread=0.0)
+    try:
+        assert drive(SLANTED) == "" and not drive.followed and drive.summary()["not_followed"] == "the xICR spread is 0"
+    finally:
+        drive.close()
+
+
+def test_drive_in_without_crl_husky_plans_as_before_and_says_it_is_not_checked_as_followed(monkeypatch, model):
+    """crl_husky cannot be imported: a loud line, `followed` False in the summary, and the answers as planned."""
+    for name in ("crl_husky", "crl_husky.base_model", "crl_husky.config_resolver", "crl_husky.follow_sim"):
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setattr(lattice, "simulated", lambda *args: pytest.fail("simulated without crl_husky"))
+    lines = []
+    drive = _drive_in(monkeypatch, model, [POST], log=lines.append)
+    try:
+        assert not drive.followed and "crl_husky cannot be imported" in drive.not_followed
+        assert any("NOT CHECKED AS FOLLOWED" in line and "crl_husky" in line for line in lines)
+        assert drive(ALONG) == ""
+        summary = drive.summary(ALONG)
+        assert summary["followed"] is False and "crl_husky cannot be imported" in summary["not_followed"]
+        assert summary["direct"] and summary["follow"]["x_icrs"] == []
+    finally:
+        drive.close()
 
 
 def test_drive_in_keeps_its_answers_and_reuses_a_path_for_another_posture(monkeypatch, model):
@@ -310,15 +419,19 @@ def test_drive_in_world_answers_as_the_planning_world_does(monkeypatch, model):
 
 
 def test_no_ros_viser_or_monitor_imports():
-    """The copied package and the drive-in check import nothing of ROS, viser, crl_husky or the monitor."""
+    """The copied package and the drive-in check import nothing of ROS, viser, crl_husky or the monitor; only
+    `follow.py` imports crl_husky, inside the one function that needs it."""
     banned = {"rclpy", "ament_index_python", "viser", "crl_husky", "husky_assembly_teleop"}
     files = sorted(Path(base_planner.__file__).parent.glob("*.py")) + [Path(drive_in.__file__)]
-    assert len(files) == 7
+    assert len(files) == 8
     for file in files:
         tree = ast.parse(file.read_text())
         names = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
         names += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom) and node.module]
-        assert not {name.split(".")[0] for name in names} & banned, file.name
+        allowed = {"crl_husky"} if file.name == "follow.py" else set()
+        assert not {name.split(".")[0] for name in names} & (banned - allowed), file.name
+        top = [node.module for node in tree.body if isinstance(node, ast.ImportFrom) and node.module]
+        assert not any(name.startswith("crl_husky") for name in top), f"{file.name} needs crl_husky to import"
     assert not ast.parse(Path(base_planner.__file__).read_text()).body[1:], "the package's __init__ imports nothing"
 
 

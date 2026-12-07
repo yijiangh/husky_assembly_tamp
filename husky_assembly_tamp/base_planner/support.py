@@ -5,6 +5,7 @@
 # *   `Debug`, here with the same methods but recording nothing.
 # * - `husky_assembly_teleop/plugins/base_planner/planner_plugin.py`: ARRIVAL_SLACK, `kept_margin`, `end_margins`.
 # * - `husky_assembly_teleop/world/clearance.py`: BASE_PLAN_DISTANCE.
+# * Added: `PlanResult.traces` and `PlanResult.follow`.
 # * Cut: everything else in those files (widgets, ament, ROS, viser, the follower, the plugin).
 """
 What the base planner's search needs from the monitor around it: its result, its steps, and the margins at the ends.
@@ -13,7 +14,7 @@ What the base planner's search needs from the monitor around it: its result, its
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
 from .world import CLEARANCE_STEP, PlanningWorld
@@ -47,6 +48,10 @@ class PlanResult(Generic[P]):
         seconds: How long it took, syncing the world included.
         direct: Whether the straight move was already free.
         detail: More on a failed search for the log, e.g. what blocked it; too long for a chip.
+        traces: Not in the monitor. The path as its follower was simulated driving it, (xICR, (N, 3) poses every
+            control cycle) per xICR; None when it was not simulated.
+        follow: Not in the monitor. The checks as followed: `x_icrs` simulated, `simulate_s`, `check_s`, and
+            `refused`, per path the follower drove into something or did not finish: `x_icr`, `what`, `at`.
     """
 
     path: P | None
@@ -54,6 +59,8 @@ class PlanResult(Generic[P]):
     seconds: float = 0.0
     direct: bool = False
     detail: str = ""
+    traces: list | None = None
+    follow: dict = field(default_factory=dict)
 
 
 class Debug:

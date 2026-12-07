@@ -1,21 +1,26 @@
 # * Copy of husky-assembly-teleop `husky_assembly_teleop/plugins/base_planner/algorithms/lattice.py` at monitor commit
 # * b75b9975. Kept close to the original so it can be re-synced: what is not listed here is verbatim.
-# * Cut: the viser `Lattice` class, the FOLLOWED layer, every use of crl_husky and of the monitor's `follow.py`
-# *      (follower model, xICR range, the simulated follow), `BasePath` and its timing, `PlanResult.hit`.
+# * Cut: the viser `Lattice` class, the FOLLOWED layer, the wiggle's model and true xICR, the search's xICR range
+# *      and swing, the second search without a drive in refused as followed, `BasePath` and its timing,
+# *      `PlanResult.hit`.
 # * Changed, all marked "Geometry only" or listed here:
-# * - `Settings`: `x_icr` and `time_limit` instead of `x_icr_spread` and `follower_model`.
+# * - `Settings`: `x_icr`, `time_limit` and `follower` (the model itself) instead of `follower_model` (its name).
 # * - `plan`: no `hit` in its results; the time limit is `settings.time_limit`.
 # * - `_plan_one`: one turning centre and no swing; `hits` checks the poses of the turning centre's path instead of
-# *   `path.driven`; `follows` checks the returned waypoints instead of simulating the follower; `found` returns
-# *   the waypoints as an array (`_points`); `tried` and `found` draw no traces; the last failure's wording.
+# *   `path.driven`; `follows` checks the returned waypoints first, then simulates the follower as the monitor
+# *   does (`follow.simulated`, at commit 50c04fc6) when `Settings.follower` is given; `found` returns the
+# *   waypoints as an array (`_points`) with the traces; `tried` and `found` draw no traces.
 # * Added at the end: `_points`, `drive_margins`, `plan_drive`.
 # * Added: `Settings.one_way_no` and EXHAUSTED (off by default: `plan` then searches both ways as the monitor does).
 """
 Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they fit, and lines up exactly where it must.
 
-- ! Geometry only: the monitor checks every move as its path follower would drive it, for a range of turning
-  centres, and simulates the follower along the path found. Here a move is checked where it is planned, for one
-  turning centre (`Settings.x_icr`), and no crl_husky code is used.
+- ! The search is geometry only: the monitor checks every move as its path follower would drive it, for a range of
+  turning centres. Here a move is checked where it is planned, for one turning centre.
+- The path found is checked as followed, as in the monitor: the follower simulated with the true turning centre at
+  the model's and `Settings.x_icr_spread` either side. ! Only with `Settings.follower`; else its waypoints only.
+- ! Not ported: the search's xICR range and swing, `roomier_goal`, `narrowed`, the wiggle's model, and the second
+  search without a drive in refused as followed.
 - Plans the turning centre (`Settings.x_icr` ahead of base_footprint), which moves like an ideal differential drive:
   a turn on the spot turns about that centre. Checks and the path returned are in base_footprint poses.
 - Moves: drive straight or along an arc, forwards or backwards, or turn on the spot. Through a narrow place (a portal)
@@ -23,7 +28,7 @@ Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they f
   straight, from where the robot has room.
 - Each move is checked in small steps, with a little extra margin on curves (`_track`, `_Node.slack`).
 - Guided by the cost still to go on a coarse map of where the robot's shape fits at each heading (`_CostMap`). The path
-  found is shortened, then its waypoints are checked once more (`follows`).
+  found is shortened, then checked once more (`follows`).
 - Narrow passages: moves may come as close as the narrow margin where the margin does not fit; the cost map makes
   such places dear, and the single move and the shortening keep the margin.
 - Searches from the tighter end first, then the other way, each with `Settings.time_limit` (so up to twice it in
@@ -45,6 +50,7 @@ from scipy.signal import fftconvolve
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from .follow import XICR_SPREAD, simulated, thinned, xicr_range
 from .path import SETTLE_DISTANCE, densify, steer
 from .support import BASE_PLAN_DISTANCE, LEAD, POSITION_STEP, TIME_LIMIT, Debug, PlanResult, end_margins, yaw_step
 from .world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
@@ -178,7 +184,10 @@ class Settings:
 
     Attributes:
         x_icr: How far base_footprint lies ahead of the robot's turning centre, metres (negative: behind), as
-            crl_husky's xICR.
+            crl_husky's xICR. Used without `follower`, whose xICR counts otherwise.
+        x_icr_spread: How far the robot's true xICR may be from the model's, either way, metres: the path found is
+            simulated at both ends and the model's. 0: not simulated.
+        follower: The robot model the onboard follower runs with (`follow.robot_model`); None: not simulated.
         lead: Straight drive onto the target, metres, from where the robot has room; 0 for none.
         turn_weight: Metres of driving one radian of turning on the spot is worth.
         margin: Keep at least this far from everything else, metres.
@@ -191,6 +200,8 @@ class Settings:
 
     # * Cindy's turning-centre offset, from crl-husky `crl_husky/config/base_models/cindy_tiles.yaml`.
     x_icr: float = -0.0171
+    x_icr_spread: float = XICR_SPREAD
+    follower: dict | None = None
     lead: float = LEAD
     turn_weight: float = TURN_WEIGHT
     margin: float = COLLISION_MARGIN
@@ -228,11 +239,13 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
     started = time.time()
     start, goal = tuple(map(float, start)), tuple(map(float, goal))
     narrow = min(settings.margin, settings.narrow_margin)
+    # The checks as followed of both directions (`PlanResult.follow`).
+    follow = {"x_icrs": [], "simulate_s": 0.0, "check_s": 0.0, "refused": []}
     for name, pose in (("start", start), ("target", goal)):
         other = world.hit_by(own, pose, narrow)
         if other is not None:
             return PlanResult(None, "cancelled" if abort.is_set() else f"{name} is in collision with {other}",
-                              time.time() - started)
+                              time.time() - started, follow=follow)
     # * From the tighter end first: a search that starts there is lined up with its narrow place already.
     backwards_first = world.clearance(own, [goal])[0] < world.clearance(own, [start])[0]
     reasons = []
@@ -240,22 +253,26 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
         debug.note(f"search {'back from the target' if backwards else 'from the start'}")
         second = settings.time_limit if settings.second_limit is None else settings.second_limit
         result = _plan_one(world, own, start, goal, abort, settings, debug,
-                           started + settings.time_limit - FINISH_RESERVE + k * second, backwards)
+                           started + settings.time_limit - FINISH_RESERVE + k * second, backwards, follow)
         if result.path is not None or abort.is_set():
-            return PlanResult(result.path, result.reason, time.time() - started, direct=result.direct)
+            return PlanResult(result.path, result.reason, time.time() - started, direct=result.direct,
+                              traces=result.traces, follow=follow)
         reasons.append(f"{'back from the target' if backwards else 'from the start'}: {result.reason}")
         if settings.one_way_no and EXHAUSTED in result.reason:
             break
-    return PlanResult(None, "; ".join(reasons), time.time() - started)
+    return PlanResult(None, "; ".join(reasons), time.time() - started, follow=follow)
 
 
 def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Event, settings: Settings, debug: Debug,
-              deadline: float, backwards: bool) -> PlanResult[np.ndarray]:
+              deadline: float, backwards: bool, follow: dict | None = None) -> PlanResult[np.ndarray]:
     """`plan` in one direction, searching until `deadline`.
 
-    `backwards`: the search runs from the start of the drive in back to `start`; the path found is reversed, then
-    driven in onto `goal` as usual.
+    - `backwards`: the search runs from the start of the drive in back to `start`; the path found is reversed, then
+      driven in onto `goal` as usual.
+    - `follow`: gets the xICRs simulated, the time simulating and checking the traces took, and each path refused as
+      followed (`PlanResult.follow`).
     """
+    follow = {"x_icrs": [], "simulate_s": 0.0, "check_s": 0.0, "refused": []} if follow is None else follow
     started = phase = time.time()
     # * The narrow margin is the hard one; the margin only where a move need not come closer.
     full = settings.margin
@@ -270,14 +287,18 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     def failed(reason: str) -> PlanResult[np.ndarray]:
         return PlanResult(None, "cancelled" if abort.is_set() else reason, time.time() - started)
 
-    x_model = settings.x_icr
+    # * The follower's model, when the path found is simulated as followed.
+    model = settings.follower if settings.x_icr_spread > 0.0 else None
+    x_model = settings.x_icr if settings.follower is None else settings.follower["xICR"]
     # * Plan the turning centre: `ahead` metres ahead of base_footprint along its heading.
     ahead = -x_model
-    # ! Geometry only: one turning centre where the monitor checks a range of them, so a turn leaves the base nowhere
-    #   off the path (no swing).
+    # ! Geometry only: the search checks one turning centre where the monitor checks a range of them, so a turn
+    #   leaves the base nowhere off the path (no swing).
     icrs = ends = (x_model,)
     swing = 0.0
     turn_step = yaw_step(world, own, icrs)
+    # The step the simulated traces are thinned to, as the monitor's: for the whole xICR range.
+    trace_step = yaw_step(world, own, (*xicr_range(x_model, settings.x_icr_spread), x_model))
     # The last check that failed: where, with which xICR, and what happened.
     failure: list = []
 
@@ -328,11 +349,16 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
             done[key] = world.hit_by(own, pose, clearance)
         return done[key]
 
-    def follows(poses) -> bool:
-        """Whether the base_footprint waypoints `poses`, in small steps, keep the margin.
+    # The traces of the last path simulated as followed: (xICR, trace) per simulated xICR.
+    traces: list = []
 
-        ! Geometry only: the monitor simulates its follower along `poses` here; this checks the path as returned.
+    def follows(poses) -> bool:
+        """Whether the base_footprint waypoints `poses`, in small steps, keep the margin, and with a follower model
+        whether the follower, simulated with each xICR of the range, finishes `poses` within the margin.
+
+        ! The waypoints' check is not in the monitor, which only simulates.
         """
+        traces.clear()
         for pose in [poses[0]] + densify(poses, POSITION_STEP, turn_step):
             if abort.is_set():
                 return False
@@ -340,11 +366,36 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
             if other is not None:
                 failure[:] = [tuple(pose), x_model, f"hits {other}", margin]
                 return False
-        return True
+        if model is None:
+            return True
+        began = time.time()
+        drives = simulated(poses, model, settings.x_icr_spread)
+        follow["x_icrs"] = [icr for icr, _trace, _why in drives]
+        follow["simulate_s"] += time.time() - began
+        began = time.time()
+        try:
+            for icr, trace, why in drives:
+                traces.append((icr, trace))
+                if why:
+                    failure[:] = [tuple(trace[-1]), icr, f"does not finish ({why})", None]
+                    return False
+                for pose in thinned(trace, POSITION_STEP, trace_step):
+                    if abort.is_set():
+                        return False
+                    other = hit_by(tuple(pose), margin)
+                    if other is not None:
+                        failure[:] = [tuple(pose), icr, f"hits {other}", margin]
+                        return False
+            return True
+        finally:
+            follow["check_s"] += time.time() - began
 
     def tried(text: str) -> None:
         """Note and draw why the path last followed failed."""
         lap(f"{text} {failure[2]} with xICR {failure[1]:+.3f} m at ({failure[0][0]:.2f}, {failure[0][1]:.2f})")
+        if model is not None:
+            follow["refused"].append({"x_icr": float(failure[1]), "what": failure[2],
+                                      "at": [float(failure[0][0]), float(failure[0][1])]})
         debug.points(FAILED_AT[0], [failure[0]], FAILED_AT[1])
         touched([(failure[0], failure[3])] if failure[3] is not None else [])
 
@@ -364,7 +415,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
 
     def found(poses, direct: bool = False) -> PlanResult[np.ndarray]:
         lap(f"found: {len(poses)} waypoints, clear with xICR {x_model:+.3f} m; {len(done)} poses checked in all")
-        return PlanResult(_points(poses), seconds=time.time() - started, direct=direct)
+        return PlanResult(_points(poses), seconds=time.time() - started, direct=direct,
+                          traces=list(traces) if model is not None else None)
 
     def room_along(back) -> tuple[float | None, str]:
         """How far along `back` from the target the robot first has PORTAL_ROOM beyond the margin, or None and why.
@@ -552,7 +604,11 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         if abort.is_set():
             return failed("cancelled")
         tried("path as followed")
-    return failed(f"the path found {failure[2]} at ({failure[0][0]:.2f}, {failure[0][1]:.2f}) when checked again")
+    if model is None:
+        return failed(f"the path found {failure[2]} at ({failure[0][0]:.2f}, {failure[0][1]:.2f}) when checked again")
+    # * The monitor's wording.
+    return failed(f"the path as followed {failure[2]} with xICR {failure[1]:+.3f} m at "
+                  f"({failure[0][0]:.2f}, {failure[0][1]:.2f})")
 
 
 class _CostMap:
@@ -1321,8 +1377,8 @@ def drive_margins(world: PlanningWorld, own: str, start, goal, margin: float) ->
 
 
 def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE_PLAN_DISTANCE,
-               time_limit: float = 8.0, one_way_no: bool = True,
-               second_limit: float | None = None) -> PlanResult[np.ndarray]:
+               time_limit: float = 8.0, one_way_no: bool = True, second_limit: float | None = None,
+               follower: dict | None = None, x_icr_spread: float = XICR_SPREAD) -> PlanResult[np.ndarray]:
     """Plan a collision-free base path from start to goal (x, y, yaw), the robot's arms and what it holds as synced.
 
     The monitor's live planning without its `roomier_goal`: the goal is planned to exactly as given.
@@ -1338,12 +1394,15 @@ def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE
             twice this.
         one_way_no: `Settings.one_way_no`: a direction that tried every pose it can reach answers for both.
         second_limit: `Settings.second_limit`: seconds for the second direction; None: `time_limit`.
+        follower: `Settings.follower`: the follower's robot model; ! None checks the path found as planned only.
+        x_icr_spread: `Settings.x_icr_spread`.
 
     Returns:
-        PlanResult[np.ndarray]: The path's waypoints (x, y, yaw), shape (N, 3), yaw unwrapped; or why there is none.
+        PlanResult[np.ndarray]: The path's waypoints (x, y, yaw), shape (N, 3), yaw unwrapped, with its `traces`
+        as followed; or why there is none.
     """
     narrow, close = drive_margins(world, own, start, goal, margin)
     with world.keeping(own, narrow, close):
         return plan(world, own, start, goal, threading.Event(),
                     Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no,
-                             second_limit=second_limit))
+                             second_limit=second_limit, follower=follower, x_icr_spread=x_icr_spread))

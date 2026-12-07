@@ -1,10 +1,12 @@
 """Whether the robot can drive to a bar's base pose with its arms frozen in a loading posture, the bar held.
 
 The robot takes its loading posture at the operator's station, gets the bar there, and keeps the posture while it
-drives to where the carry starts. `DriveIn` asks the monitor's base planner, copied without its follower checks
-(`husky_assembly_tamp.base_planner`), for a path of that drive in the scene of the bar's carry.
+drives to where the carry starts. `DriveIn` asks the monitor's base planner, copied
+(`husky_assembly_tamp.base_planner`), for a path of that drive in the scene of the bar's carry, and accepts it only
+if the onboard follower, simulated, drives it clear (`base_planner.follow`).
 
 ! Importing this module needs the shared core library (`scaffolding_assembly_core`).
+! Without crl_husky the follower is not simulated: `DriveIn.followed` is False and its summary says so.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from scaffolding_assembly_core.geometry import shape_mesh
 from scaffolding_assembly_core.process.types import GROUND_PREFIX
 
 from husky_assembly_tamp.base_planner.collision import held_bodies
+from husky_assembly_tamp.base_planner.follow import XICR_SPREAD, robot_model, thinned, xicr_range
 from husky_assembly_tamp.base_planner.lattice import Settings, drive_margins, plan_drive
 from husky_assembly_tamp.base_planner.path import densify
 from husky_assembly_tamp.base_planner.support import BASE_PLAN_DISTANCE, POSITION_STEP, yaw_step
@@ -48,13 +51,19 @@ class DriveIn:
         goal: (x, y, yaw) of the bar's base pose, where the drive ends.
         asks: How often it was asked; `reused` of those were answered by a path found for an earlier posture.
         seconds: Time spent answering so far; the first answer builds the world.
-        refused: Per refused posture, in the order asked: `reason`, `timed_out` and `seconds`.
+        refused: Per refused posture, in the order asked: `reason`, `timed_out`, `seconds` and `as_followed`:
+            per path its search found that the follower drove into something or did not finish, the `x_icr`,
+            `what` and `at` (x, y).
+        followed: Whether paths are checked as the follower, simulated, drives them; `not_followed` says why not.
+        follow: The checks as followed so far: `x_icrs` simulated, `simulate_s`, `trace_check_s`, `paths_refused`
+            (paths found, then refused as followed) and `reuses_refused` (earlier paths not reused for it).
         left_out: Other robots left out of the scene because the process does not say where they are, and why.
     """
 
     def __init__(self, process, bar_id: str, joint_names_12: Sequence[str], station: Sequence[float], base=None,
                  margin: float = BASE_PLAN_DISTANCE, time_limit: float = 10.0,
-                 log: Optional[Callable[[str], None]] = None) -> None:
+                 log: Optional[Callable[[str], None]] = None, x_icr_spread: float = XICR_SPREAD,
+                 follower: Optional[Dict[str, float]] = None) -> None:
         """Build the scene of the bar's carry as the drive sees it; the world opens with the first question.
 
         Args:
@@ -67,12 +76,26 @@ class DriveIn:
             time_limit: The search's time limit, seconds: its first direction gets this less the search's finish
                 reserve (3 s), the second `SECOND_DIRECTION_S` more.
             log: Gets a line per answer.
+            x_icr_spread: How far the robot's true xICR may be from its follower model's, either way, metres: a
+                path is simulated as followed at both ends and the model's. 0: paths are checked as planned only.
+            follower: The follower's robot model; None: the robot's own, from crl_husky (`robot_model`).
         """
         self.names, self.log = list(joint_names_12), log
         self.station = tuple(float(value) for value in station)
         self.margin, self.time_limit = float(margin), float(time_limit)
         self.scene, action, _carry = carry_scene(process, bar_id, base=base)
         self.robot = action.robot
+        self.x_icr_spread, self.follower, self.not_followed = float(x_icr_spread), follower, ""
+        if self.x_icr_spread <= 0.0:
+            self.follower, self.not_followed = None, "the xICR spread is 0"
+        elif follower is None:
+            self.follower, self.not_followed = robot_model(self.robot)
+            if self.follower is None:
+                # ! Loud, and on the terminal even without a log: the answers are weaker than the monitor's.
+                (self.log or print)(f"[!] [drive-in] NOT CHECKED AS FOLLOWED, geometry only: {self.not_followed}")
+        self.followed = self.follower is not None
+        self.follow: Dict[str, Any] = {"x_icrs": [], "simulate_s": 0.0, "trace_check_s": 0.0, "paths_refused": 0,
+                                       "reuses_refused": 0}
         scene = self.scene
         held = set(held_bodies(scene, self.robot))
         tools = {tool.id for tool in scene.robots[self.robot].model.tools.values()}
@@ -105,8 +128,9 @@ class DriveIn:
         # Per posture asked (`_key`): the answer. Per accepted posture: its joints and which of `_paths` it drives.
         self._verdicts: Dict[Tuple[int, ...], str] = {}
         self._accepted: List[Tuple[np.ndarray, int]] = []
-        # The drive paths found so far: (N, 3) waypoints of (x, y, yaw), and whether the straight move was free.
-        self._paths: List[Tuple[np.ndarray, bool]] = []
+        # The drive paths found so far: (N, 3) waypoints of (x, y, yaw), whether the straight move was free, and
+        # the path as followed, (xICR, trace) per simulated xICR (none when not simulated).
+        self._paths: List[Tuple[np.ndarray, bool, list]] = []
         # Per posture whose search runs elsewhere (`expect`): what to call for its result.
         self._ahead: Dict[Tuple[int, ...], Callable[[], Any]] = {}
         if self.log is not None:
@@ -126,11 +150,11 @@ class DriveIn:
         self.asks += 1
         key = _key(conf12)
         if key not in self._verdicts:
-            reason, timed_out = self._check(conf12)
+            reason, timed_out, as_followed = self._check(conf12)
             self._verdicts[key] = reason
             if reason:
                 self.refused.append({"reason": reason, "timed_out": timed_out,
-                                     "seconds": round(perf_counter() - started, 3)})
+                                     "seconds": round(perf_counter() - started, 3), "as_followed": as_followed})
         self.seconds += perf_counter() - started
         if self.log is not None:
             self.log(f"  [drive-in] {self._verdicts[key] or 'a drive path exists'}")
@@ -167,18 +191,19 @@ class DriveIn:
         self._sync(conf12)
         return plan_drive(self.world, self.robot, self.station, self.goal, self.margin,
                           self.time_limit if time_limit is None else float(time_limit),
-                          second_limit=SECOND_DIRECTION_S)
+                          second_limit=SECOND_DIRECTION_S, follower=self.follower, x_icr_spread=self.x_icr_spread)
 
     def expect(self, conf12: Sequence[float], result: Callable[[], Any]) -> None:
         """Say that a posture's search runs elsewhere: its answer calls `result` for what `search` returned there
         instead of searching, when it needs a search at all; None from it, and the search runs here."""
         self._ahead[_key(conf12)] = result
 
-    def _check(self, conf12: Sequence[float]) -> Tuple[str, bool]:
+    def _check(self, conf12: Sequence[float]) -> Tuple[str, bool, List[Dict[str, Any]]]:
         """A new posture's answer, cheapest check first; see `__call__`.
 
         Returns:
-            Tuple[str, bool]: The reason ("" when a path exists), and whether a refusal is for lack of time.
+            Tuple[str, bool, List[Dict[str, Any]]]: The reason ("" when a path exists), whether a refusal is for
+            lack of time, and the paths its search refused as followed (`refused`).
         """
         self._sync(conf12)
         world, robot = self.world, self.robot
@@ -188,27 +213,44 @@ class DriveIn:
                 hit = world._hit(robot, pose, narrow)
                 if hit is not None:
                     part, other = (self.scene.label(object_id) for object_id in hit)
-                    return f"at the {name}, {part} is in collision with {other}", False
-            # * A path found for another posture, walked with these arms as the search checks its own.
-            turn_step = yaw_step(world, robot, (Settings().x_icr,))
-            for index, (points, _direct) in enumerate(self._paths):
+                    return f"at the {name}, {part} is in collision with {other}", False, []
+            # * A path found for another posture, walked with these arms as the search checks its own: its
+            # * waypoints, then its traces as followed, which the posture does not change.
+            x_icr = Settings().x_icr if self.follower is None else self.follower["xICR"]
+            turn_step = yaw_step(world, robot, (x_icr,))
+            trace_step = yaw_step(world, robot, (*xicr_range(x_icr, self.x_icr_spread), x_icr))
+            for index, (points, _direct, traces) in enumerate(self._paths):
                 poses = [tuple(points[0])] + densify(points, POSITION_STEP, turn_step)
-                if all(world._hit(robot, pose, narrow) is None for pose in poses):
-                    self.reused += 1
-                    self._accepted.append((np.asarray(conf12, dtype=float), index))
-                    return "", False
+                if not all(world._hit(robot, pose, narrow) is None for pose in poses):
+                    continue
+                began = perf_counter()
+                clear = all(world._hit(robot, tuple(pose), narrow) is None for _x_icr, trace in traces
+                            for pose in thinned(trace, POSITION_STEP, trace_step))
+                self.follow["trace_check_s"] += perf_counter() - began
+                if not clear:
+                    self.follow["reuses_refused"] += 1
+                    continue
+                self.reused += 1
+                self._accepted.append((np.asarray(conf12, dtype=float), index))
+                return "", False, []
         # ? No "boxed in at the goal" shortcut: the search may reach the goal by a turn-drive-turn from anywhere
         #   near it, so no fixed set of last moves has to be free.
         ahead = self._ahead.pop(_key(conf12), None)
         result = ahead() if ahead is not None else None
         if result is None:
             result = plan_drive(world, robot, self.station, self.goal, self.margin, self.time_limit,
-                                second_limit=SECOND_DIRECTION_S)
+                                second_limit=SECOND_DIRECTION_S, follower=self.follower,
+                                x_icr_spread=self.x_icr_spread)
+        as_followed = list(result.follow.get("refused", []))
+        self.follow["x_icrs"] = result.follow.get("x_icrs") or self.follow["x_icrs"]
+        self.follow["simulate_s"] += result.follow.get("simulate_s", 0.0)
+        self.follow["trace_check_s"] += result.follow.get("check_s", 0.0)
+        self.follow["paths_refused"] += len(as_followed)
         if result.path is None:
-            return f"no drive path from the station: {result.reason}", TIMED_OUT in result.reason
-        self._paths.append((result.path, result.direct))
+            return f"no drive path from the station: {result.reason}", TIMED_OUT in result.reason, as_followed
+        self._paths.append((result.path, result.direct, result.traces or []))
         self._accepted.append((np.asarray(conf12, dtype=float), len(self._paths) - 1))
-        return "", False
+        return "", False, []
 
     def _sync(self, conf12: Sequence[float]) -> None:
         """Put the arms at these joints in the world, and leave out what stands wholly above the robot (OVERHEAD)."""
@@ -235,18 +277,22 @@ class DriveIn:
 
         Returns:
             Dict[str, Any]: `station`, `goal`, `margin`, `time_limit`, `asks`, `accepted` (postures that can drive
-            in), `reused`, `seconds`, `refused`; and for an accepted `conf12` its path as `points`
-            ([[x, y, yaw], ...]), `length_m` and `direct`.
+            in), `reused`, `seconds`, `refused`, `followed` (with `not_followed`, why not), `x_icr_spread` and
+            `follow`; and for an accepted `conf12` its path as `points` ([[x, y, yaw], ...]), `length_m` and
+            `direct`.
         """
         out = {"station": list(self.station), "goal": list(self.goal), "margin": self.margin,
                "time_limit": self.time_limit, "asks": self.asks, "accepted": len(self._accepted), "reused": self.reused,
-               "seconds": round(self.seconds, 3), "refused": [dict(entry) for entry in self.refused]}
+               "seconds": round(self.seconds, 3), "refused": [dict(entry) for entry in self.refused],
+               "followed": self.followed, "not_followed": self.not_followed, "x_icr_spread": self.x_icr_spread,
+               "follow": {key: round(value, 3) if isinstance(value, float) else value
+                          for key, value in self.follow.items()}}
         # * By distance, not by `_key`: a planned path's first waypoint is the accepted posture up to rounding.
         index = None if conf12 is None else next(
             (index for posture, index in self._accepted
              if np.abs(posture - np.asarray(conf12, dtype=float)).max() <= SAME_POSTURE), None)
         if index is not None:
-            points, direct = self._paths[index]
+            points, direct, _traces = self._paths[index]
             out.update(points=points.tolist(), direct=direct,
                        length_m=float(np.hypot(*np.diff(points[:, :2], axis=0).T).sum()))
         return out

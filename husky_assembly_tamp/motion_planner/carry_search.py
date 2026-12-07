@@ -484,15 +484,15 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             (:func:`pair_seed`); None draws a new one every run.
         log (Callable[[str], None]): gets a line per step.
         processes (int): a round's next pairs searched at a time, the best here and each other in a forked copy
-            of this process; their results count in rank order, as if searched one after the other, and a class's
-            time is charged with every search's own. The drive in's searches for the next poses run ahead the same
-            way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other. The
-            searches get the same seeds as with 1, but their time limits are wall clock: processes side by side
-            share the machine, so a search can still end otherwise. A search made side by side with one that
-            grew the goal tree of its goal posture is made again, from that tree, and so are those after it;
-            nothing of their first making counts. A
-            forked search that fails is searched here; one still running ``CHILD_ALLOWANCE_S`` past its limit is
-            ended and its pair dropped.
+            of this process; their results count in rank order, and a class's time is charged with every search's
+            own. A later pair of a batch gets the time left after the full limits of those before it, so near the
+            end of a class's time it can get less than in turn, and then its growth is not kept. The drive in's
+            searches for the next poses run ahead the same way when ``start_accept`` has ``search`` and ``expect``
+            (``DriveIn``). 1: one after the other. The searches get the same seeds as with 1, but their time limits
+            are wall clock: processes side by side share the machine, so a search can still end otherwise. A search
+            made side by side with one that grew the goal tree of its goal posture is made again, from that tree,
+            and so are those after it; nothing of their first making counts. A forked search that fails is searched
+            here; one still running ``CHILD_ALLOWANCE_S`` past its limit is ended and its pair dropped.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
@@ -899,7 +899,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                     tried["timed_out"] = True
                     return None
                 # * The next pairs, up to ``processes`` at a time: each later one gets the time that is left when
-                # * those before it use all of theirs, so the class's time is shared as when searched in turn.
+                # * those before it use all of theirs, so the batch stays within the class's time.
                 batch, limits, asked = [], [], goal_verdict.seconds
                 while waiting and len(batch) < processes and left - sum(limits) > 0.0:
                     pair = waiting.pop(0)

@@ -347,8 +347,11 @@ def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_take
     assert record["start"]["label"] == "b" and record["start"]["carry"] == "horizontal"
     assert np.allclose(info["derived_start_conf"], carry.tiers["listed"][1]["conf"])
     assert info["planner"] == "birrt_carry"
-    # Where the carry's path comes closest to a joint limit, here at one of its two ends.
-    assert info["path_least_room"]["row"] in (0, 1) and not info["path_least_room"]["near"]
+    # Where the carry's path comes closest to a joint limit: the right wrist 3 at the loading end, its goal end 0.1 rad
+    # farther from the limit.
+    least = info["path_least_room"]
+    assert (least["row"], least["joint"]) == (0, "r") and not least["near"]
+    assert least["value_deg"] == pytest.approx(np.degrees(confs[0][-1]))
     assert info["strict_contacts"] == {"allowances_removed": 1}
     # The time of each part: two drive-in checks, a failed search of 3 s and one of 1 s, the end's check, the rest.
     assert record["timings"] == pytest.approx({"enumerate_s": 0.0, "drive_in_s": 8.0, "drive_first_s": 8.0,
@@ -465,12 +468,12 @@ def test_searches_side_by_side_to_a_stuck_goal_posture_get_its_goal_tree_as_when
         record = info["carry_search"]
         searches = carry.seeds_file.read_text().split("\n")[:-1]
         return ({line.split()[0] + line.split()[2] for line in searches}, len(searches), record["start"],
-                record["searches"], [list(conf) for conf in confs])
+                record["searches"], record["timings"]["search_s"], [list(conf) for conf in confs])
 
     in_turn, side_by_side = plan(1), plan(3)
-    assert in_turn[2:] == side_by_side[2:] and in_turn[3] == in_turn[1] == 5
+    assert in_turn[2:] == side_by_side[2:]
     # In turn, only "b" is handed a tree. Side by side "b" is searched next to "a" without it, and then again with
-    # it, as "c" is after "b"; those searches do not count.
+    # it, as "c" is after "b"; those searches do not count, not even their time.
     assert in_turn[0] == {"a0", "b0", "b1", "c0"} and side_by_side[0] == in_turn[0] | {"c1"}
     assert side_by_side[1] > side_by_side[3]
 

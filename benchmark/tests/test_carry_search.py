@@ -475,6 +475,36 @@ def test_searches_side_by_side_to_a_stuck_goal_posture_get_its_goal_tree_as_when
     assert side_by_side[1] > side_by_side[3]
 
 
+@pytest.mark.parametrize("refused", [False, True])
+def test_a_search_made_again_leaves_nothing_of_its_first_making(monkeypatch, refused):
+    # One goal posture, stuck for "a" and "b": in turn, "b" grows on from "a"'s tree, gets it no farther and closes it,
+    # and "c" is never searched. Side by side, "b" and "c" are searched beside "a" and made again: "c"'s path, found
+    # in a child and its end taken or refused there, adds no time and asks nothing here.
+    listed = [start("a"), start("b", pose=1), start("c", pose=2)]
+
+    def plan(processes: int):
+        carry = Carry(monkeypatch, {"listed": listed})
+        carry.stuck, carry.connects, carry.refuse_goal = {0}, {"c": 3.0}, {0} if refused else set()
+        search = carry.search
+
+        def c_connects(planner, start_conf, **options):
+            stuck, carry.stuck = carry.stuck, set() if carry.label_of(start_conf) == "c" else carry.stuck
+            try:
+                return search(planner, start_conf, **options)
+            finally:
+                carry.stuck = stuck
+
+        monkeypatch.setattr(api, "plan_constrained_dual_arm", c_connects)
+        confs, info = carry.plan(processes=processes, random_seed=5)
+        record = info["carry_search"]
+        return (confs, {key: seconds for key, seconds in record["timings"].items() if key != "total_s"}, carry.asked,
+                record["searches"], record["routes_found"])
+
+    in_turn = plan(1)
+    assert in_turn[0] is None and in_turn[3] == 2 and in_turn[1]["search_s"] == 6.0
+    assert plan(3) == in_turn
+
+
 @pytest.mark.parametrize("connects", [{"b2": 3.0, "c": 3.0}, {"b2": 3.0}])
 def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refused(monkeypatch, connects):
     # "b2", a second posture of pose 1, gets its path in a child and is taken there; asked here again, the drive in

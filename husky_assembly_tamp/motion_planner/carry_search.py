@@ -489,7 +489,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             way when ``start_accept`` has ``search`` and ``expect`` (``DriveIn``). 1: one after the other. The
             searches get the same seeds as with 1, but their time limits are wall clock: processes side by side
             share the machine, so a search can still end otherwise. A search made side by side with one that
-            grew the goal tree of its goal posture is made again, from that tree, and so are those after it. A
+            grew the goal tree of its goal posture is made again, from that tree, and so are those after it;
+            nothing of their first making counts. A
             forked search that fails is searched here; one still running ``CHILD_ALLOWANCE_S`` past its limit is
             ended and its pair dropped.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
@@ -726,10 +727,11 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                                 - (goal_verdict.seconds + start_verdict.seconds - asked_before))
         return confs, found, marks
 
-    def search_together(batch: List[Dict[str, Any]], limits: List[float], seeds: List[int]):
+    def search_together(batch: List[Dict[str, Any]], limits: List[float], seeds: List[int], regrown: set):
         """The searches of some pairs at the same time, the first here and each other in a forked child; yields per
         pair, in order, its :func:`search` result (None for a child that hung) and how long it took, a child's
-        timings and answers taken over. A child that failed is searched here instead. Stopping early ends the
+        timings and answers taken over. A child that failed is searched here instead. It stops at the first pair
+        whose goal posture is in ``regrown`` by its turn, nothing of that one taken over. Stopping early ends the
         children still running."""
         drive_ahead([])  # the processes are the searches' now
 
@@ -746,6 +748,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             began = perf_counter()
             yield search(batch[0], limits[0], seeds[0]), perf_counter() - began
             for child, pair, limit, seed in zip(children, batch[1:], limits[1:], seeds[1:]):
+                if pair["goal_posture"] in regrown:
+                    # Its search is made again: checked before its time and answers are taken over, so it counts once.
+                    return
                 answer = child.result()
                 if answer is None and child.timed_out:
                     yield None, 0.0
@@ -905,15 +910,11 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 clock["until"] += goal_verdict.seconds - asked  # asking is not on the class's search time
                 began, took_all = perf_counter(), 0.0
                 regrown: set = set()  # the goal postures whose kept goal tree a search of this batch grew
-                results = (search_together(batch, limits, [pair_seed(seed, pair, done) for pair in batch]) if batch
-                           else iter(()))
-                for at, (pair, own_limit, (result, took)) in enumerate(zip(batch, limits, results)):
-                    if pair["goal_posture"] in regrown:
-                        # * Searched in turn it would have grown on from that tree: it and those after it in the
-                        # * batch count as not searched yet, and come first in the next batch.
-                        waiting[:0] = batch[at:]
-                        results.close()
-                        break
+                results = (search_together(batch, limits, [pair_seed(seed, pair, done) for pair in batch], regrown)
+                           if batch else iter(()))
+                taken = 0  # the results taken, in batch order
+                for pair, own_limit, (result, took) in zip(batch, limits, results):
+                    taken += 1
                     if result is None:  # its child hung: as if not searched, and not searched again
                         pair["dropped"] = True
                         tried["hung"] += 1
@@ -930,6 +931,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                         return carry
                     if grown.get(pair["goal_posture"], {}).get("tree") is not tree:
                         regrown.add(pair["goal_posture"])
+                # * A pair whose goal posture's tree a search before it grew would, searched in turn, have grown on
+                # * from that tree: ``search_together`` stopped there, and it and those after it count as not searched
+                # * yet and come first in the next batch.
+                waiting[:0] = batch[taken:]
                 # The class's time goes down by the searches' own time, not by how long they took side by side.
                 clock["until"] += (perf_counter() - began) - took_all
 

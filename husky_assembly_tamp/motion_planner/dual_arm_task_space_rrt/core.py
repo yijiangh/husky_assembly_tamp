@@ -3675,7 +3675,8 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
         feature_points (Sequence[np.ndarray]): the bar's corners, in the bar frame.
         position_res (float): the search's position step, metres.
         rotation_res (float): the walks' rotation step, radians.
-        max_rows (int): the rows to try at most, a walk's added nodes and one more each.
+        max_rows (int): the rows to try, a walk's added nodes and one more each; a walk starts while fewer were
+            tried, so the last one may go up to ``LOCAL_STEPS`` rows past them.
         deadline (Optional[float]): ``time.time()`` to stop at; None for no time limit.
 
     Returns:
@@ -3695,7 +3696,7 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
             complete = False
             break
         if len(nodes) > 20 and rng.random() < 0.5:
-            source = nodes[int(rng.choice(np.argsort(reach)[-max(5, len(nodes) // 10):]))]
+            source = nodes[int(rng.choice(np.argsort(reach, kind="stable")[-max(5, len(nodes) // 10):]))]
         else:
             source = nodes[int(rng.integers(len(nodes)))]
         walk(source, local_target(rng, source.config, position_res, rotation_res))

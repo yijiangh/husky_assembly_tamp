@@ -3680,7 +3680,8 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
 
     Returns:
         Dict[str, Any]: ``walks``, ``nodes`` (added), ``reach_m`` (the farthest node's distance from the root),
-        ``out`` (whether that is ``LOCAL_REACH_M`` or more) and ``complete`` (False when the deadline cut it).
+        ``out`` (whether that is ``LOCAL_REACH_M`` or more) and ``complete`` (False when the deadline cut it or
+        ``max_rows`` is 0).
     """
     root = pose_to_feature_vec(nodes[0].config, feature_points)
 
@@ -3688,7 +3689,7 @@ def grow_locally(nodes: List[TreeNode], rng: np.random.Generator,
         corners = pose_to_feature_vec(node.config, feature_points)
         return float(np.linalg.norm(corners - root) / np.sqrt(len(feature_points)))
 
-    reach, before, walks, complete = [reach_of(node) for node in nodes], len(nodes), 0, True
+    reach, before, walks, complete = [reach_of(node) for node in nodes], len(nodes), 0, max_rows > 0
     while max(reach) < LOCAL_REACH_M and (len(nodes) - before) + walks < max_rows:
         if deadline is not None and time.time() >= deadline:
             complete = False
@@ -3782,7 +3783,8 @@ def plan_pose_birrt(
     are all within ``LOCAL_REACH_M`` of its root is first grown out of its pocket by local walks
     (:func:`grow_locally`), once, for ``LOCAL_ROWS_PER_S`` rows per whole second of ``max_time``; the report is
     ``debug_tree_out["local_growth"]`` (None without one) and the goal tree as that growth left it
-    ``debug_tree_out["local_tree"]`` (None when the time limit cut the growth): the same on any machine.
+    ``debug_tree_out["local_tree"]`` (None when the time limit cut the growth; under a second it gets no rows and
+    counts as cut): the same on any machine.
     ``goal_tree`` is an earlier search's ``local_tree`` from the same goal pose to grow on from
     (:func:`add_kept_tree`). Kept and locally grown nodes do not count when the smaller tree is picked.
 
@@ -4002,7 +4004,9 @@ def plan_pose_birrt(
 
                     grown = grow_locally(nodes_b, rng, walk, feature_points, position_res, turn_res,
                                          int(LOCAL_ROWS_PER_S * int(max_time)), deadline=start_time + max_time)
-                    if grown["walks"]:  # with none the tree was out of any pocket already
+                    # With no walk and out, the tree was out of any pocket already; with no walk and not out, the
+                    # deadline or a limit under a second left no rows, and the report says it was cut.
+                    if grown["walks"] or not grown["out"]:
                         local_growth, way_out = grown, way_out + grown["nodes"]
                         local_nodes = len(nodes_b) if grown["complete"] else 0
                         missed["b"] = 0 if grown["out"] else missed["b"]

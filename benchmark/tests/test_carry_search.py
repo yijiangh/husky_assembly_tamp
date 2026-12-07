@@ -789,6 +789,24 @@ def test_a_goal_posture_whose_goal_tree_does_not_leave_its_pocket_gets_no_more_s
     assert f"back: no search connected: 0 search(es) in 0 s, searches stopped: {stopped}" in why
 
 
+def test_a_growth_not_kept_is_counted_and_said_in_a_line(monkeypatch):
+    listed = [start("a"), start("b", pose=1), start("c", pose=2)]
+    # The only goal posture is stuck, and every search's time limit cuts its growth.
+    carry, lines = Carry(monkeypatch, {"listed": listed}), []
+    carry.goals, carry.stuck, carry.cut = [POSTURE + 0.1], {0}, {0}
+    confs, info = carry.plan(log=lines.append)
+    cut = [line for line in lines if "the search's time limit cut it" in line]
+    assert info["carry_search"]["classes"]["horizontal/vertical/back"]["growths_cut"] == len(cut)
+    assert len(cut) == len(carry.searched) > 3
+    # The second search got only the 2 s left of the class's time.
+    carry, lines = Carry(monkeypatch, {"listed": listed}), []
+    carry.goals, carry.stuck = [POSTURE + 0.1], {0}
+    confs, info = carry.plan(max_time=5.0, log=lines.append)
+    assert carry.searched == [("a", 3.0), ("b", 2.0)]
+    assert info["carry_search"]["classes"]["horizontal/vertical/back"]["growths_cut"] == 1
+    assert [line for line in lines if "got less than the round's time limit" in line]
+
+
 def test_a_pair_whose_found_path_compas_fab_refuses_is_not_searched_again(monkeypatch):
     carry = Carry(monkeypatch)
     carry.connects = {"b": 10.0}

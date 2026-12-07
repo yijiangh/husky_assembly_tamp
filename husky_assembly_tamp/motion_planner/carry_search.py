@@ -502,7 +502,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
         all free ones of a tier that has none), pairs, ``drive_in`` per pose asked about (``timed_out``
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
-        (searches whose forked copy gave no answer), ``poses_not_asked`` (loading poses with pairs the drive in was
+        (searches whose forked copy gave no answer), ``growths_cut`` (local growths of a goal tree not kept, as
+        their search's time limit cut them or was short), ``poses_not_asked`` (loading poses with pairs the drive in was
         not asked about, for a class that gave no carry), ``seams`` (joins that failed where the trees met, by how
         their joints differed there: ``same_joints``, ``whole_turns``, ``other_solution``),
         ``goal_postures_refused`` and ``pairs_left_out`` (the goal
@@ -609,8 +610,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         tiers = [(tier, [pose for pose in poses if pose["carry"] in carries]) for tier, poses in tiers]
         tried = {"poses": 0, "start_postures": 0, "pairs": 0, "drive_in": [], "drive_passed": 0, "searches": 0,
                  "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [], "seconds": 0.0,
-                 "timed_out": False, "hung": 0, "goal_postures_refused": [], "pairs_left_out": 0, "stopped": "",
-                 "seams": {}, "poses_not_asked": 0, "outcome": None}
+                 "timed_out": False, "hung": 0, "growths_cut": 0, "goal_postures_refused": [], "pairs_left_out": 0,
+                 "stopped": "", "seams": {}, "poses_not_asked": 0, "outcome": None}
         record["classes"]["/".join(carries)] = tried
         # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
         # of time; pairs: the ranked pairs of the poses the drive in took; every: all its pairs.
@@ -816,10 +817,17 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 if why.startswith("seam_"):
                     tried["seams"][why[5:]] = tried["seams"].get(why[5:], 0) + count
             local = (found.get("profile") or {}).get("local_growth")
-            if local and local["complete"] and whole:
+            if local and not (local["complete"] and whole):
+                # A growth the time limit cut, or of a search that got only the rest of its class's time, is not
+                # kept, as it is not the same on another machine: it is counted as cut instead.
+                tried["growths_cut"] += 1
+                log(f"[carry] goal posture {pair['goal_posture']}: a local growth of its goal tree is not kept, "
+                    + ("the search's time limit cut it" if not local["complete"]
+                       else "its search got less than the round's time limit")
+                    + f" ({local['walks']} walks)")
+            elif local:
                 # The goal tree was grown locally: the next search to this goal posture grows on from the farthest,
-                # as the growth left it. A growth the time limit cut, or of a search that got only the rest of its
-                # class's time, is not kept or counted: it is not the same on another machine.
+                # as the growth left it.
                 index = pair["goal_posture"]
                 pocket = grown.setdefault(index, {"walks": 0, "reach_m": 0.0, "out": False})
                 farther = local["reach_m"] > pocket["reach_m"] + POCKET_GAIN_M

@@ -279,6 +279,14 @@ def test_local_growth_cut_by_the_time_limit_says_so_and_its_tree_is_not_kept(mon
     assert profile["local_growth"]["complete"] is False and profile["local_tree"] is None
 
 
+def test_a_time_limit_under_a_second_gives_no_local_rows_and_says_the_growth_was_cut(monkeypatch):
+    monkeypatch.setattr(core.time, "time", lambda: 0.0)  # the clock stands still: the steps end the search
+    _poses, _confs, profile = plan(monkeypatch, joints_of(START, -1), joints_of(GOAL, -1), collides=in_a_box,
+                                   max_iterations=200, max_time=0.5, goal_sample_prob=0.2, sample_fn=sampler([]))
+    grown = profile["local_growth"]
+    assert grown["walks"] == 0 and grown["complete"] is False and profile["local_tree"] is None
+
+
 def test_a_local_walk_is_a_dozen_rows_that_move_the_bars_ends_two_position_steps_at_most():
     rng, step = np.random.default_rng(0), 0.01
     turn_step = step / core.BAR_LENGTH  # as the search walks locally: half the angle a row turns the bar by

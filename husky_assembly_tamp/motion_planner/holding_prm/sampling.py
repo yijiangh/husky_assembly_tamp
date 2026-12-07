@@ -175,6 +175,53 @@ def fast_collision_fn(planner: PyBulletPlanner, state: RobotCellState,
     return collides
 
 
+def room_fn(planner: PyBulletPlanner, state: RobotCellState, joint_names_12: Sequence[str], reach: float,
+            left_out: Callable[[str], bool] = lambda name: False,
+            ) -> Callable[[Sequence[float]], Tuple[float, Optional[Tuple[str, str]]]]:
+    """How close the arms, their tools and what they carry come to anything not on the robot, at any twelve arm joints
+    (the core's ``SearchCheck.distances``).
+
+    - The robot's own parts against each other are not measured, nor the standing bodies ``left_out`` names.
+    - ! For postures :func:`fast_collision_fn` found free; make a new one after the planner loads a cell again.
+
+    Args:
+        planner (PyBulletPlanner): the planner, with the cell loaded.
+        state (RobotCellState): the state to measure in; not changed.
+        joint_names_12 (Sequence[str]): the twelve arm joints, in the order of the values given.
+        reach (float): measured up to this, metres.
+        left_out (Callable[[str], bool]): whether a standing body is left out, by its name.
+
+    Returns:
+        Callable[[Sequence[float]], Tuple[float, Optional[Tuple[str, str]]]]: ``conf12 -> (room, pair)``: the least
+        distance, at most ``reach``, and the pair's two names (None when nothing is within ``reach``).
+
+    Raises:
+        ValueError: when a body rides on a tool (``SearchCheck`` would not move it).
+    """
+    if any(body.attached_to_tool and not body.is_hidden for body in state.rigid_body_states.values()):
+        raise ValueError("room_fn cannot measure a body carried on a tool.")
+    standing = {name for name, body in state.rigid_body_states.items()
+                if not body.attached_to_link and not body.is_hidden and not left_out(name)}
+    standing |= {name for name, tool in (state.tool_states or {}).items() if not tool.attached_to_group}
+    _watch_placement(planner)
+    planner.set_robot_cell_state(state)
+    check = SearchCheck(_PlacedWorld(planner, state), list(joint_names_12), margin=float(reach), self_margin=0.0)
+    planner.placed_for, loads = check, planner.cell_loads
+
+    def room(conf12: Sequence[float]) -> Tuple[float, Optional[Tuple[str, str]]]:
+        if planner.cell_loads != loads:
+            raise RuntimeError("The planner loaded a cell since this room check was made; make a new one.")
+        if planner.placed_for is not check:
+            planner.set_robot_cell_state(state)
+            planner.placed_for = check
+        near = {pair: distance for pair, distance in check.distances(conf12).items()
+                if pair[0] in standing or pair[1] in standing}
+        pair = min(near, key=near.get, default=None)
+        return (float(reach), None) if pair is None else (min(float(reach), near[pair]), pair)
+
+    return room
+
+
 def compas_fab_check(planner: PyBulletPlanner, state: RobotCellState, names: List[str], options: Dict[str, Any],
                      standing_only: bool) -> Callable[[Sequence[float]], bool]:
     """compas_fab's ``check_collision`` at any joint values, then the :func:`tool_pairs` it leaves unchecked.

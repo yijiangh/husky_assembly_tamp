@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from husky_assembly_tamp.motion_planner import api, carry_search, ik_labels
+from husky_assembly_tamp.motion_planner.holding_prm import sampling
 from husky_assembly_tamp.motion_planner.holding_prm.holding import arm_limits
 
 TURN = 2.0 * np.pi
@@ -111,6 +112,36 @@ def test_start_postures_are_every_posture_of_every_loading_pose_with_its_pose_no
     assert found[1]["midpoint"] == [0.0, 0.0, 1.1] and found[1]["roll_deg"] == -90.0
 
 
+def test_room_is_measured_to_what_is_not_on_the_robot_but_the_floor_and_the_ground(monkeypatch):
+    built = {}
+
+    class Check:
+        """``SearchCheck`` with set distances: what its pairs within ``margin`` would be."""
+
+        def __init__(self, mirror, names, margin=0.0, self_margin=None, pair_margins=None):
+            built.update(margin=margin, self_margin=self_margin)
+
+        def distances(self, values):
+            return {("robot/left_ur_arm_forearm_link", "bar"): 0.001, ("bar", "floor"): 0.0,
+                    ("robot/right_ur_arm_wrist_1_link", "ground/sheet"): 0.002, ("bar", "joints/J1"): 0.06,
+                    ("robot/left_ur_arm_wrist_2_link", "belle_tool"): 0.03}
+
+    def body(link=None):
+        return SimpleNamespace(attached_to_link=link, attached_to_tool=None, is_hidden=False)
+
+    monkeypatch.setattr(sampling, "SearchCheck", Check)
+    state = SimpleNamespace(rigid_body_states={"bar": body("left_tool"), "floor": body(), "ground/sheet": body(),
+                                               "joints/J1": body()},
+                            tool_states={"AT3L": SimpleNamespace(attached_to_group="left"),
+                                         "belle_tool": SimpleNamespace(attached_to_group=None)})
+    planner = SimpleNamespace(client=SimpleNamespace(robot_cell=None), set_robot_cell_state=lambda state: None,
+                              set_robot_cell=lambda *args: None)
+    room = sampling.room_fn(planner, state, ["j"] * 12, 0.1, lambda name: name == "floor" or name.startswith("ground/"))
+    # The bar against the robot's own arm, the floor and the ground are not room; another robot's tool is.
+    assert room(np.zeros(12)) == (0.03, ("robot/left_ur_arm_wrist_2_link", "belle_tool"))
+    assert built == {"margin": 0.1, "self_margin": 0.0}
+
+
 def test_listed_poses_are_offered_at_every_roll_about_the_bar():
     listed = {"carry": "vertical", "midpoint": [0.8, 0.0, 0.6], "roll_deg": 60.0, "label": "v", "source": "file"}
     offered = carry_search.with_rolls([listed])
@@ -200,7 +231,8 @@ class Carry:
         stuck: indices of the goal postures no search connects to: each search grows its goal tree by
             ``POCKET_WALKS`` local walks and leaves it in its pocket; of those in ``cut`` the time limit cuts the
             growth. ``trees``: per search, the goal tree it was handed.
-        drive_length: label -> the length of its drive in (``start_accept``'s ``summary``).
+        drive_length: label -> the length of its drive in (``start_accept``'s ``summary``); room: label -> its
+            room at the goal (``room_fn``), ``ROOM_ENOUGH_M`` when not given.
         searched: per search, (label, time limit); ``asked``: per question, ("goal" or "start", label), or
             ("goal posture", index) for one asked about before a search.
         seeds_file: when set, each search adds a line "label seed searches" to this file, the last how many
@@ -216,6 +248,7 @@ class Carry:
         self.late, self.late_passes, self.refused, self.time_limit = set(), set(), [], 8.0
         self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
         self.seeds_file = None
+        self.room = {}  # label -> its room at the goal, metres; ``ROOM_ENOUGH_M`` when not given
         self.now = 0.0
         monkeypatch.setattr(carry_search, "perf_counter", lambda: self.now)
         monkeypatch.setattr(carry_search, "strict_carry_state", lambda state: (state, [("bar", "mate")]))
@@ -223,6 +256,8 @@ class Carry:
         monkeypatch.setattr(carry_search, "holding_model", lambda *args: (
             SimpleNamespace(limits=arm_limits(), home_conf12=np.zeros(12)), np.eye(4)))
         monkeypatch.setattr(carry_search, "fast_collision_fn", lambda *args: None)
+        monkeypatch.setattr(carry_search, "room_fn", lambda *args: lambda conf: (
+            self.room.get(self.label_of(conf), carry_search.ROOM_ENOUGH_M), ("bar", "joints/J1")))
         monkeypatch.setattr(carry_search, "expand_bar_pose", self.goal_postures)
         monkeypatch.setattr(carry_search, "start_postures", self.start_postures)
         monkeypatch.setattr(carry_search, "grid_poses", lambda step: [
@@ -679,6 +714,55 @@ def test_the_poses_the_drive_in_takes_are_searched_easiest_drive_first(monkeypat
     carry.plan()
     assert carry.asked[:2] == [("start", "near"), ("start", "far")]  # asked nearest the goal posture first
     assert carry.searched[:2] == [("far", 3.0), ("near", 3.0)]
+
+
+def test_a_loading_posture_with_too_little_room_at_the_goal_is_refused_and_counted(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("close"), start("roomy", pose=1, conf=POSTURE - 0.2)]})
+    carry.room = {"close": carry_search.ROOM_M - 0.01, "roomy": carry_search.ROOM_M}
+    carry.connects = {"close": 3.0, "roomy": 3.0}
+    confs, info = carry.plan()
+    # Nearer the goal posture, the close one would have been asked and searched first; it is neither.
+    assert confs is not None and carry.searched == [("roomy", 3.0)]
+    assert ("start", "close") not in carry.asked
+    record = info["carry_search"]
+    assert record["classes"]["horizontal/vertical/back"]["room_refused"] == 1
+    assert record["start"]["room_m"] == pytest.approx(carry_search.ROOM_M)
+
+
+def test_a_class_whose_postures_all_lack_room_says_so_and_the_next_class_is_tried(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical"), start("b", pose=1, carry="back")]})
+    carry.room, carry.connects = {"v": 0.0}, {"v": 3.0, "b": 3.0}
+    confs, info = carry.plan(class_order=carry_search.CLASS_ORDER)
+    assert confs is not None and carry.searched == [("b", 3.0)]
+    vertical = info["carry_search"]["classes"]["vertical"]
+    assert vertical["outcome"] == "no_room" and vertical["room_refused"] == 1
+    assert "vertical: all 1 loading posture(s) on a goal posture's IK solutions have less than 5 cm room" in (
+        info["carry_search"]["picked_because"])
+    # With no other class, the plan's failure says it; another outcome's text adds the count.
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    carry.room = {"v": 0.0}
+    confs, info = carry.plan(class_order=("vertical",))
+    assert confs is None and info["failure_reason"] == "carry_no_room_at_goal"
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical"), start("w", carry="vertical")]})
+    carry.room, carry.refuse_start = {"v": 0.0}, {"w"}
+    confs, info = carry.plan(class_order=("vertical",))
+    assert info["failure_reason"] == "carry_starts_refused"
+    assert info["carry_search"]["why"].endswith("; 1 loading posture(s) refused for less than 5 cm room at the goal")
+
+
+def test_more_room_at_the_goal_is_asked_about_and_searched_first(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("near"), start("far", pose=1, conf=POSTURE - 0.2)]})
+    # Nearer the goal posture, "near" would be asked and searched first (as in the test above).
+    carry.room = {"near": 0.06, "far": 0.08}
+    carry.plan()
+    assert carry.asked[:2] == [("start", "far"), ("start", "near")]
+    assert carry.searched[:2] == [("far", 3.0), ("near", 3.0)]
+    # Room is ranked in whole centimetres, up to ``ROOM_ENOUGH_M``: then the nearer goes first again.
+    for room in ({"near": 0.061, "far": 0.064}, {"near": carry_search.ROOM_ENOUGH_M, "far": 0.5}):
+        carry = Carry(monkeypatch, {"listed": [start("near"), start("far", pose=1, conf=POSTURE - 0.2)]})
+        carry.room = room
+        carry.plan()
+        assert carry.asked[:2] == [("start", "near"), ("start", "far")]
 
 
 def test_the_drive_in_is_asked_about_a_few_poses_first_and_about_more_before_each_further_round(monkeypatch):

@@ -38,7 +38,8 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
         (twelve joints a row, the loading posture first), ``base`` (the base pose it was planned at: position and
         quaternion, seven numbers), ``loading_class`` (the loading pose's class: "horizontal", "vertical" or
         "back"; None when not known), ``station`` ([x, y, yaw in degrees], or None when the drive in was not
-        checked), ``drive_path`` ([[x, y, yaw in radians], ...]), ``insert_joints``, ``retreat_joints``,
+        checked), ``drive_path`` ([[x, y, yaw in radians], ...]), ``followed`` (whether the drive in was checked
+        as the base's follower, simulated, drives it; None when not known), ``insert_joints``, ``retreat_joints``,
         ``solved_against``, ``tamp`` (its commit) and ``saved_at``.
 
     Raises:
@@ -63,7 +64,7 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
         "loading_class": start.get("carry") or None,
         "station": None if station is None else [float(station[0]), float(station[1]),
                                                  math.degrees(float(station[2])) % 360.0],
-        "drive_path": drive.get("points"),
+        "drive_path": drive.get("points"), "followed": drive.get("followed"),
         "insert_joints": follow.get("insert_joints"), "retreat_joints": follow.get("retreat_joints"),
         "solved_against": record.get("solved_against"),
         "tamp": repo_state(os.path.dirname(os.path.abspath(__file__))),

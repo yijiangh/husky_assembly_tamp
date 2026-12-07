@@ -565,6 +565,11 @@ def plan_carry(args) -> int:
                         log=lambda line: print(line[:200]))
         print(f"[plan] the start must be a loading posture the base can drive in with from the station at "
               f"({args.station[0]:.2f}, {args.station[1]:.2f}) m, {args.station[2]:.0f} deg")
+        if drive.followed:
+            print(f"[plan] a drive in must be clear as the follower drives it, simulated with the true xICR at the "
+                  f"model's ({drive.follower['xICR']:+.4f} m) and {drive.x_icr_spread:.2f} m either side")
+        else:
+            print(f"[plan] ! drive ins are NOT checked as followed, as planned only: {drive.not_followed}")
     elif args.cdfm_backend == "prm" or args.starts_file:
         print("[plan] ! loading postures are NOT checked for the drive in (no --station, or --no-drive-in)")
     authored = goal_joints(movement, robot, names)
@@ -605,6 +610,12 @@ def plan_carry(args) -> int:
         if follow is not None:
             follow.close()
         if drive is not None:
+            checks = drive.follow
+            print(f"[plan] drive in: followed {str(drive.followed).lower()}"
+                  + (f", xICR {', '.join(f'{x_icr:+.3f}' for x_icr in checks['x_icrs'])} m; {checks['paths_refused']} "
+                     f"path(s) found and {checks['reuses_refused']} reuse(s) refused as followed; simulation "
+                     f"{checks['simulate_s']:.2f} s, trace checks {checks['trace_check_s']:.2f} s" if drive.followed
+                     else f" ({drive.not_followed})"))
             drive.close()
 
         if confs is None:

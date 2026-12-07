@@ -524,7 +524,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended before
         every pair had its rounds: "the goal tree did not leave its pocket"), seconds and ``outcome``: ``carry`` or
         a key of ``OUTCOMES``), ``picked_because``,
-        ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches,
+        ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches and,
+        from a drive in that simulates the follower, ``drive_simulate_s`` and ``drive_trace_check_s``,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``), and with
         ``path_least_room``: where the path comes closest to a joint limit (``joint``, ``row``, ``value_deg``,
@@ -970,6 +971,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def finish_times() -> None:
         timings["follow_on_s"], timings["drive_in_s"] = goal_verdict.seconds, start_verdict.seconds
+        # Of the drive in's time, the follower's simulation and the checks of its traces (``DriveIn.follow``).
+        checks = getattr(start_verdict.accept, "follow", None) or {}
+        timings.update({f"drive_{key}": float(checks[key]) for key in ("simulate_s", "trace_check_s")
+                        if key in checks})
         record["goal"]["refused"] = sum(1 for why_not in ends.values() if why_not)
 
     # * Rule 2: the drive in first, for every class (its grid too when its listed poses give no pair).

@@ -8,6 +8,7 @@ Run with::
 """
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -388,3 +389,76 @@ def test_the_compas_fab_check_hands_over_one_state_that_compas_fab_does_not_copy
     assert handed[0] is handed[1] is handed[0].copy() and handed[0] is not template
     assert list(handed[0].robot_configuration.joint_values) == [0.9] * 12
     assert template.copy() is not template
+
+
+def cancelling_checks(monkeypatch, abort: threading.Event, at: int) -> list:
+    """Hand the plan collision checks that set ``abort`` in their call number ``at`` (0: never); returns the list
+    each check that ran is noted in, True for one that ran with the flag already set."""
+    ran = []
+
+    def check(conf, *args):
+        ran.append(abort.is_set())
+        if len(ran) == at:
+            abort.set()
+        return False
+
+    check.explain = lambda conf: [("bar", "mate")]
+    monkeypatch.setattr(api, "_build_cfab_collision_fn", lambda *args: check)
+    monkeypatch.setattr(api, "_search_collision_fn", lambda *args: check)
+    return ran
+
+
+def test_a_plan_cancelled_at_any_check_after_the_search_runs_no_further_check_and_answers_cancelled(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)  # so the post check runs too
+    steps = {"dense_check_step_deg": 1.0, "strict_contacts": True}
+    # Not cancelled: the final check, the dense check and the post check all run, and the flag changes nothing.
+    ran = cancelling_checks(monkeypatch, threading.Event(), at=0)
+    confs, info = wiring.plan(pinned=True, abort=threading.Event(), **steps)
+    total = len(ran)
+    assert confs is not None and info["dense_check"]["ok"] and info["post_check"]["ok"] and total > 20
+    for at in range(1, total):
+        abort = threading.Event()
+        ran = cancelling_checks(monkeypatch, abort, at)
+        confs, info = wiring.plan(pinned=True, abort=abort, **steps)
+        # ! "cancelled" also from the strict contacts' plan: never explained as the pending mate at the goal.
+        assert confs is None and info["failure_reason"] == "cancelled", at
+        assert len(ran) == at and not any(ran), at
+
+
+def test_a_plan_cancelled_during_the_search_or_between_two_steps_answers_cancelled(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    abort = threading.Event()
+    found = wiring.birrt
+
+    def search(**asked):
+        # The search is handed the flag, and checks that look at it.
+        assert asked["abort"] is abort
+        abort.set()
+        asked["joint_collision_fn"](wiring.start)
+        return found(**asked)
+
+    monkeypatch.setattr(core, "plan_pose_birrt", search)
+    confs, info = wiring.plan(pinned=True, abort=abort)
+    assert confs is None and info == {"failure_reason": "cancelled"}
+
+    # Set by the smoothing's last row: the next step does not start.
+    abort = threading.Event()
+    monkeypatch.setattr(core, "plan_pose_birrt", found)
+    monkeypatch.setattr(smooth, "smooth_dual_arm_pose_path",
+                        lambda *, path_poses, path_confs, **_kwargs: (abort.set(), (path_poses, path_confs))[1])
+    rounded = []
+    monkeypatch.setattr(api, "_round_corners", lambda *args: rounded.append(1))
+    confs, info = wiring.plan(pinned=True, abort=abort, round_corners={})
+    assert confs is None and info["failure_reason"] == "cancelled" and not rounded
+
+
+def test_each_step_after_the_search_says_that_it_starts(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)
+    lines = []
+    monkeypatch.setattr(core.logger, "info", lines.append)
+    assert wiring.plan(pinned=True, dense_check_step_deg=1.0)[0] is not None
+    assert lines == ["held plan: path of 4 rows found (connected); final check of its rows",
+                     "held plan: smoothing 4 rows", "held plan: dense check between 3 rows, every 1 deg",
+                     "held plan: post check of 3 rows"]

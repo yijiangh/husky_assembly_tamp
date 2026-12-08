@@ -36,6 +36,7 @@ from __future__ import annotations
 
 # * Standard library
 import os
+import threading
 import time
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -51,6 +52,7 @@ from pybullet_planning.motion_planners.rrt import TreeNode, configs
 # * This package (husky_assembly_tamp) — data paths + shared helpers
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 from husky_assembly_tamp.motion_planner import ssik_ik
+from husky_assembly_tamp.motion_planner.cancel import check as check_cancel
 from husky_assembly_tamp.utils.params import DATA_DIR
 from husky_assembly_tamp.utils.util import calculate_pose_error, normalize_angles, setup_logger
 
@@ -3774,9 +3776,13 @@ def plan_pose_birrt(
     goal_turns_free: bool = False,
     sample_fn: Optional[Callable[[np.random.Generator], PoseLike]] = None,
     goal_tree: Optional[Dict[str, Any]] = None,
+    abort: Optional[threading.Event] = None,
     **_unused_kwargs: Any,
 ) -> Tuple[Optional[List[PoseLike]], Optional[List[FullConf]]]:
     """Bidirectional pose-space RRT-Connect with dual-arm IK propagation.
+
+    ``abort``, set from another thread, ends the search at its next step or collision check by raising
+    ``cancel.PlanningCancelled``; the caller hands in collision checks that look at it too (``cancel.stopping``).
 
     A tree is stuck when ``STUCK_WALKS`` of its walks in a row added no node: the other tree then takes every
     second step (``debug_tree_out["stuck_flips"]`` counts them), whichever tree is stuck and however far it got.
@@ -3925,6 +3931,7 @@ def plan_pose_birrt(
 
         for iteration in range(max_iterations):
             total_iterations += 1
+            check_cancel(abort)
             if (time.time() - start_time) >= max_time:
                 stopped_on = "max_time"
                 break

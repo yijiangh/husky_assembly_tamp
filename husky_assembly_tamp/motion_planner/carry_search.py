@@ -74,6 +74,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
 from husky_assembly_tamp.motion_planner.plan_margins import (
     FLOOR_MARGIN,
     OWN_ARM_MARGIN,
+    WRIST_1_MARGIN,
     PLAN_MARGIN,
     ArmPlanMargins,
     least_distances,
@@ -544,8 +545,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         from a drive in that simulates the follower, ``drive_simulate_s`` and ``drive_trace_check_s``,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
         posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``), ``margins`` (None at
-        contact only, else ``plan_mm``, ``floor_mm`` and ``own_arm_mm``) and, for a carry planned with margins,
-        ``keeps``: the three margins, ``clamps`` (the pairs closer at an end of the picked pair and what they keep,
+        contact only, else ``plan_mm``, ``floor_mm``, ``own_arm_mm`` and ``wrist_1_mm``) and, for a carry planned with
+        margins, ``keeps``: these margins, ``clamps`` (the pairs closer at an end of the picked pair and what they keep,
         ``ArmPlanMargins.clamped``), ``start_clamps`` (how many of them the loading posture has) and ``least_mm``
         (per class of pairs the least distance along the path, measured every ``KEEPS_STEP_RAD``,
         ``plan_margins.least_distances``; ``timings["margins_s"]``), and with
@@ -612,7 +613,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     goals_near = [rules.distances(goal) for goal in goals] if margins else []
     goals_clamps = [rules.clamped(near)[1] for near in goals_near]
     record["margins"] = None if not margins else {
-        "plan_mm": 1e3 * PLAN_MARGIN, "floor_mm": 1e3 * FLOOR_MARGIN, "own_arm_mm": 1e3 * OWN_ARM_MARGIN}
+        "plan_mm": 1e3 * PLAN_MARGIN, "floor_mm": 1e3 * FLOOR_MARGIN, "own_arm_mm": 1e3 * OWN_ARM_MARGIN,
+        "wrist_1_mm": 1e3 * WRIST_1_MARGIN}
     timings["enumerate_s"] += perf_counter() - phase
     log(f"[carry] goal pose: {len(goals)} free posture(s) of {record['goal']['branch_pairs']} branch pair(s)")
     if margins:
@@ -1093,7 +1095,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 def _margins_text() -> str:
     """The margins in words."""
     return (f"{1e3 * PLAN_MARGIN:g} mm from everything, {1e3 * FLOOR_MARGIN:g} mm from the floor, a tool "
-            f"{1e3 * OWN_ARM_MARGIN:g} mm from its own arm")
+            f"{1e3 * OWN_ARM_MARGIN:g} mm from its own arm, {1e3 * WRIST_1_MARGIN:g} mm from its wrist_1")
 
 
 def _clamps_text(clamps: Sequence[Dict[str, Any]], most: int = 4) -> str:

@@ -1070,19 +1070,19 @@ def test_with_margins_each_search_keeps_them_clamped_where_its_own_ends_are_clos
     built, own = frozenset(("bar", "built")), frozenset(("tool", WRIST))
     assert by_label["a"]["margin"] == by_label["b"]["margin"] == 0.01
     assert by_label["a"]["pair_margins"] == {built: pytest.approx(0.002), own: 0.0}
-    # "b" is clamped by the goal posture only, and a tool keeps its half millimetre from its own arm.
-    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0005}
+    # "b" is clamped by the goal posture only, and a tool keeps its 1.5 mm from its own wrist_1.
+    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0015}
     keeps = info["carry_search"]["keeps"]
-    assert (keeps["plan_mm"], keeps["floor_mm"], keeps["own_arm_mm"]) == (10.0, 50.0, 0.5)
+    assert [keeps[key] for key in ("plan_mm", "floor_mm", "own_arm_mm", "wrist_1_mm")] == [10.0, 50.0, 0.5, 1.5]
     assert keeps == {**info["carry_search"]["margins"], "start_clamps": 2, "least_mm": {
         "self": {"mm": 12.0, "pair": ["robot/a", "robot/b"], "row": 1}}, "clamps": [
-        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 0.5, "own_arm": True},
+        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 1.5, "own_arm": True},
         {"pair": ["bar", "built"], "kept_mm": pytest.approx(2.0), "usual_mm": 10.0, "own_arm": False}]}
     assert "margins_s" in info["carry_search"]["timings"]
     said = "\n".join(lines)
     assert "goal posture 0: closer than the margins for bar - built 3.5 mm (usual 10)" in said
     assert "listed: 1 of 2 loading posture(s) keep the margins; closer for: " in said
-    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 0.5), bar - built 2 mm (usual 10)" in said
+    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 1.5), bar - built 2 mm (usual 10)" in said
 
 
 def test_with_margins_ends_that_keep_them_are_asked_about_and_searched_first(monkeypatch):

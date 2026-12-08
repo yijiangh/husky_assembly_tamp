@@ -13,12 +13,13 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base. Pairs are
    ranked: a straight drive in first, then both ends with room to the joint limits, more room at the goal, the
    shorter drive, the nearer in joint space; with ``margins``, ends that keep the margins themselves come before
-   those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is free: the listed poses are offered
-   with every roll, and so is the class's grid of midpoints. Pairs that turn a shoulder pan by more than
-   ``PAN_SWING`` come after a class's other pairs, whatever else ranks them.
+   those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is
+   free: the listed poses are offered with every roll, and so is the class's grid of midpoints. Pairs that turn a
+   shoulder pan by more than ``PAN_SWING`` come after a class's other pairs, whatever else ranks them.
    Before all of that, the authored goal posture (``goal_reference``, Rhino's, chosen with care) comes first:
    class by class in the wanted order the pairs that end on it are searched, with ``AUTHORED_SHARE`` of each
-   class's time, and only when none gives a carry the classes get their turns with their other pairs. A class's
+   class's time, and only when none gives a carry the classes get their turns with their other pairs, those to
+   the goal postures with more room for the insert and the retreat first (``goal_accept.room_at``). A class's
    poses with a pair to it are asked about first.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
@@ -691,6 +692,47 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                     f"search goes to it on any: {ends[index]}")
         return not closed(pair)
 
+    # Per goal posture the follow-on check took when asked for its room: the least its arm links keep along the
+    # insert and the retreat, metres in whole centimetres (``goal_accept.room_at``). Filled for the fallback.
+    goal_room: Dict[int, float] = {}
+
+    def rank(pair: Dict[str, Any]) -> tuple:
+        """A pair's rank, the best first: to the authored goal posture, to a goal posture with more room for the
+        insert and the retreat, not swinging a shoulder pan, a straight drive in (once the drive in took its
+        pose), room to the joint limits, ends that keep the margins, more room at the goal base, the
+        shorter drive, the nearer in joint space."""
+        direct, length = pair.get("ease", (False, 0.0))
+        return (not pair["authored"], -goal_room.get(pair["goal_posture"], 0.0), pair["swings"], direct,
+                pair["cramped"], pair["short"], pair["room_rank"], length, pair["joint_distance"])
+
+    def waits(group: Sequence[Dict[str, Any]]) -> tuple:
+        """A loading pose's rank among those waiting for the drive in: its best pair's."""
+        return min(rank(pair) for pair in group)
+
+    def rooms_first() -> None:
+        """The fallback's order: ask the follow-on check about every goal posture not asked yet (about 2 s
+        each), and rank the pairs to those with more room for the insert and the retreat first."""
+        room_at = getattr(goal_verdict.accept, "room_at", None)
+        if room_at is None:
+            return
+        for index, goal in enumerate(goals):
+            if index == authored:
+                continue
+            if index not in ends:
+                ends[index] = goal_verdict(goal)
+            room = None if ends[index] else room_at(goal)
+            if room is not None:
+                goal_room[index] = round(float(room), 2)
+        record["goal"]["room_m"] = {str(index): room for index, room in sorted(goal_room.items())}
+        log("[carry] the other goal postures, most room for the insert and the retreat first: "
+            + (", ".join(f"{index} ({100 * room:.0f} cm)" for index, room in sorted(
+                goal_room.items(), key=lambda item: -item[1])) or "none")
+            + "".join(f"; {index} refused ({why_not})" for index, why_not in sorted(ends.items())
+                      if why_not and index != authored))
+        for cls in classes.values():
+            cls["pairs"].sort(key=rank)
+            cls["waiting"].sort(key=waits)
+
     # * Rule 1: the classes in the wanted order; without one, all of them as one class.
     wanted = [(carry,) for carry in class_order] if class_order is not None else [tuple(CARRY_CLASSES)]
     width = 1 if class_order is not None else len(CARRY_CLASSES)
@@ -751,9 +793,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)
             by_pose.setdefault(pair["start"]["pose"], []).append(pair)
         cls["every"] += pairs
-        cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=lambda group: min(
-            (not pair["authored"], pair["swings"], pair["cramped"], pair["short"], pair["room_rank"],
-             pair["joint_distance"]) for pair in group))
+        cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=waits)
         for key, more in (("poses", len(poses)), ("start_postures", free), ("room_refused", close),
                           ("pairs", len(pairs))):
             cls["tried"][key] += more
@@ -770,7 +810,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 f"{np.degrees(PAN_SWING):.0f} deg, they come last")
         if margins and starts:
             tight = sum(1 for start in starts if start["clamps"])
-            most = ", ".join(f"{count}x {what}" for what, count in sorted(closer.items(), key=lambda item: -item[1])[:3])
+            most = ", ".join(f"{count}x {what}"
+                             for what, count in sorted(closer.items(), key=lambda item: -item[1])[:3])
             log(f"[carry] {name}, {tier}: {len(starts) - tight} of {len(starts)} loading posture(s) keep the margins"
                 + (f"; closer for: {most}" if tight else ""))
 
@@ -794,10 +835,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def ask(name: str, count: int, again: bool = False) -> None:
         """Rule 2: ask the drive in about a class's next best waiting poses (``again``: about those refused for
-        lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked: those that
-        do not swing a shoulder pan first, a straight
-        drive, ends with room to the joint limits, more room at the goal, the shorter drive, the nearer in
-        joint space."""
+        lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked (``rank``)."""
         cls, tried = classes[name], classes[name]["tried"]
         source, passed = cls["late"] if again else cls["waiting"], 0
         # A pose all of whose pairs end on goal postures no search goes to any more is not asked about.
@@ -822,9 +860,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             passed += 1
             for pair in group:
                 pair["ease"] = (not drive.get("direct", False), drive.get("length_m", 0.0))
-            cls["pairs"] = sorted(cls["pairs"] + group, key=lambda pair: (
-                not pair["authored"], pair["swings"], pair["ease"][0], pair["cramped"], pair["short"],
-                pair["room_rank"], pair["ease"][1], pair["joint_distance"]))
+            cls["pairs"] = sorted(cls["pairs"] + group, key=rank)
         tried["drive_passed"] += passed
         if asked:
             log(f"[carry] {name}: the drive in takes {passed} of {asked} loading pose(s) asked"
@@ -1136,6 +1172,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         log(f"[carry] {name}: no carry to the authored goal posture ({count} pair(s) end on it, {used:.0f} s of "
             f"searches)")
     # * Rules 3 and 4: class by class, each with an even share of the search time that is left.
+    if goal_reference is not None:
+        rooms_first()
     for index, name in enumerate(classes):
         tried, began = classes[name]["tried"], perf_counter()
         result, used = search_class(name, (max_time - spent) / (len(classes) - index),

@@ -254,6 +254,9 @@ class Carry:
         self.near, self.margins = {}, []
         # Per search, the goal posture it went to; only_goal: the one goal posture searches connect to (None: any).
         self.goals_searched, self.only_goal = [], None
+        # Index of a goal posture -> the room the follow-on check found for its insert and retreat (``room_at``),
+        # metres; None: a check that tells no room.
+        self.goal_rooms = None
         self.now = 0.0
         monkeypatch.setattr(carry_search, "_PlacedWorld", self.world)
         monkeypatch.setattr(carry_search, "least_distances", lambda rules, path, step: {
@@ -370,6 +373,18 @@ class Carry:
         self.now += 2.0
         return "insert: no path" if posture in self.refuse_goal else ""
 
+    def follow_on(self):
+        """``goal_accept``, with ``room_at`` when ``goal_rooms`` is set."""
+        if self.goal_rooms is None:
+            return self.goal_accept
+
+        def check(conf) -> str:
+            return self.goal_accept(conf)
+
+        check.room_at = lambda conf: self.goal_rooms.get(int(np.argmin(
+            [np.abs((np.asarray(conf) - goal + np.pi) % TURN - np.pi).max() for goal in self.goals])))
+        return check
+
     def __call__(self, conf) -> str:
         """The drive in (``start_accept``)."""
         label = self.label_of(conf)
@@ -398,7 +413,7 @@ class Carry:
         return carry_search.plan_carry(
             self.planner, "state", active_bar_id="bar", goal_ee_frames={}, home_conf=np.zeros(12),
             loading_poses=[{"carry": carry, "tier": "listed"} for carry in CLASSES + ("horizontal",)],
-            goal_accept=self.goal_accept, start_accept=self, **options)
+            goal_accept=self.follow_on(), start_accept=self, **options)
 
 
 def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_taken_is_the_carry(monkeypatch):
@@ -950,6 +965,31 @@ def test_the_other_goal_postures_get_their_turn_when_no_class_has_a_carry_to_the
     assert record["picked_because"] == "vertical is the most wanted class"
     # The authored posture had half of each class's time: 500 of 1000 s for the first class, 250 of the rest.
     assert carry_search.AUTHORED_SHARE == 0.5
+
+
+def test_the_other_goal_postures_are_searched_to_in_order_of_their_room_for_the_insert_and_retreat(monkeypatch):
+    """B20 on 8 Dec fell back to a goal posture whose forearm passed 3 cm over the floor on the insert."""
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    # Three goal postures, the second the authored one; no search connects to it, nor to the first.
+    carry.goals, carry.only_goal = [POSTURE + 0.1, POSTURE + 0.12, POSTURE + 0.14], 2
+    carry.connects, carry.goal_rooms = {"v": 3.0}, {0: 0.03, 2: 0.08}
+    lines = []
+    confs, info = carry.plan(class_order=("vertical",), goal_reference=POSTURE + 0.12, log=lines.append)
+    record = info["carry_search"]
+    # After the authored posture, the roomiest: posture 2, though posture 0 is nearer in joint space.
+    assert confs is not None and carry.goals_searched == [1, 1, 2]
+    assert record["start"]["goal_posture"] == 2 and record["goal"]["room_m"] == {"0": 0.03, "2": 0.08}
+    assert ("goal posture", 0) in carry.asked and ("goal posture", 2) in carry.asked
+    assert "most room for the insert and the retreat first: 2 (8 cm), 0 (3 cm)" in "".join(lines)
+
+
+def test_a_goal_posture_the_follow_on_refuses_when_asked_for_its_room_is_not_searched_to(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    carry.goals, carry.only_goal, carry.refuse_goal = [POSTURE + 0.1, POSTURE + 0.12, POSTURE + 0.14], 0, {2}
+    carry.connects, carry.goal_rooms = {"v": 3.0}, {0: 0.03, 2: 0.08}
+    confs, info = carry.plan(class_order=("vertical",), goal_reference=POSTURE + 0.12)
+    assert confs is not None and carry.goals_searched == [1, 1, 0]
+    assert info["carry_search"]["goal"]["room_m"] == {"0": 0.03}
 
 
 def test_without_the_authored_posture_among_the_free_goal_postures_none_comes_first(monkeypatch):

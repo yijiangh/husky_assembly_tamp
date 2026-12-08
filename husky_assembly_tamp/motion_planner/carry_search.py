@@ -610,14 +610,14 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     # * With margins: how close each goal posture's pairs are, for the clamps of the searches to it.
     rules = ArmPlanMargins(_PlacedWorld(planner, state), names) if margins else None
     goals_near = [rules.distances(goal) for goal in goals] if margins else []
+    goals_clamps = [rules.clamped(near)[1] for near in goals_near]
     record["margins"] = None if not margins else {
         "plan_mm": 1e3 * PLAN_MARGIN, "floor_mm": 1e3 * FLOOR_MARGIN, "own_arm_mm": 1e3 * OWN_ARM_MARGIN}
     timings["enumerate_s"] += perf_counter() - phase
     log(f"[carry] goal pose: {len(goals)} free posture(s) of {record['goal']['branch_pairs']} branch pair(s)")
     if margins:
         log(f"[carry] paths keep {_margins_text()}; a pair closer at a search's start or goal keeps what it has there")
-        for index, near in enumerate(goals_near):
-            clamps = rules.clamped(near)[1]
+        for index, clamps in enumerate(goals_clamps):
             log(f"[carry] goal posture {index}: " + (f"closer than the margins for {_clamps_text(clamps)}"
                                                      if clamps else "keeps the margins"))
     if not goals:
@@ -700,8 +700,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             if margins:
                 pair["margins"], pair["clamps"] = rules.clamped(pair["start"]["near"],
                                                                 goals_near[pair["goal_posture"]])
-                pair["short"] = _short(pair["start"]["clamps"]) + _short(rules.clamped(
-                    goals_near[pair["goal_posture"]])[1])
+                pair["short"] = bool(pair["start"]["clamps"]) + bool(goals_clamps[pair["goal_posture"]])
             # More room first, in whole centimetres, up to enough.
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)
             by_pose.setdefault(pair["start"]["pose"], []).append(pair)
@@ -1102,11 +1101,6 @@ def _clamps_text(clamps: Sequence[Dict[str, Any]], most: int = 4) -> str:
     shown = [f"{' - '.join(clamp['pair'])} {clamp['kept_mm']:g} mm (usual {clamp['usual_mm']:g})"
              for clamp in clamps[:most]]
     return ", ".join(shown) + (f" and {len(clamps) - most} more" if len(clamps) > most else "")
-
-
-def _short(clamps: Sequence[Dict[str, Any]]) -> int:
-    """1 when an end has a pair closer than its margin, else 0."""
-    return int(bool(clamps))
 
 
 def _covers(grown_with: Optional[Dict[str, Any]], wanted: Optional[Dict[str, Any]]) -> bool:

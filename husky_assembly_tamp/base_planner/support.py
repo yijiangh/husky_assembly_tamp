@@ -5,7 +5,7 @@
 # *   `Debug`, here with the same methods but recording nothing.
 # * - `husky_assembly_teleop/plugins/base_planner/planner_plugin.py`: ARRIVAL_SLACK, `kept_margin`, `end_margins`.
 # * - `husky_assembly_teleop/world/clearance.py`: BASE_PLAN_DISTANCE.
-# * Added: `PlanResult.traces` and `PlanResult.follow`.
+# * Added: `PlanResult.traces`, `PlanResult.moved` and `PlanResult.follow`.
 # * Cut: everything else in those files (widgets, ament, ROS, viser, the follower, the plugin).
 """
 What the base planner's search needs from the monitor around it: its result, its steps, and the margins at the ends.
@@ -50,6 +50,7 @@ class PlanResult(Generic[P]):
         detail: More on a failed search for the log, e.g. what blocked it; too long for a chip.
         traces: Not in the monitor. The path as its follower was simulated driving it, (xICR, (N, 3) poses every
             control cycle) per xICR; None when it was not simulated.
+        moved: Not in the monitor's result. How the target moved for room (`lattice.roomier_goal`); "" if not.
         follow: Not in the monitor. The checks as followed: `x_icrs` simulated, `simulate_s`, `check_s`, and
             `refused`, per path the follower drove into something or did not finish: `x_icr`, `what`, `at`.
     """
@@ -60,6 +61,7 @@ class PlanResult(Generic[P]):
     direct: bool = False
     detail: str = ""
     traces: list | None = None
+    moved: str = ""
     follow: dict = field(default_factory=dict)
 
 

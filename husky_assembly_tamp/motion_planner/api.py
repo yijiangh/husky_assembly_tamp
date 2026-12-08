@@ -1264,8 +1264,14 @@ def plan_constrained_dual_arm(
     sample_fn: Optional[Callable[[np.random.Generator], Any]] = None,
     goal_tree: Optional[Dict[str, Any]] = None,
     search_margins: Optional[Any] = None,
+    seed_path: Optional[Sequence[Sequence[float]]] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """Constrained dual-arm SE(3) RRT with a rigid bar grasp.
+
+    ``seed_path`` (search backend, a fixed start): a carry of this bar planned earlier, twelve joints a row, from
+    where the arms stand. It is solved again for where the robot stands, checked, and repaired where it fails
+    (``seed_reuse.reuse_seed``, report in ``info["seed_reuse"]``); only when that gives no path does the search run,
+    in the time left. A path from it goes through every check and step after the search as a searched one does.
 
     Options of the search backend, used by ``carry_search.plan_carry``:
 
@@ -1790,7 +1796,25 @@ def plan_constrained_dual_arm(
         # * continuity gate. The single-tree plan_pose_rrt is kept for archival
         # * comparison only (use_birrt=False).
         rrt_fn = plan_pose_birrt if use_birrt else plan_pose_rrt
-        path_poses, path_confs = rrt_fn(
+        path_poses = path_confs = None
+        seed_spent = 0.0
+        if seed_path is not None and enable_ik and enforce_collision and not derive_start:
+            # * The bar's earlier carry first: solved again for this base, repaired where it fails here.
+            from husky_assembly_tamp.motion_planner.seed_reuse import reuse_seed
+
+            seed_start = perf_counter()
+            path_poses, path_confs, info["seed_reuse"] = reuse_seed(
+                seed_path=seed_path, start_conf=start_conf, goal_conf=goal_conf_arr,
+                world_from_bar_goal=world_from_bar_goal, robot_puid=robot_puid,
+                grasp_bar_from_left=grasp_bar_from_left, grasp_bar_from_right=grasp_bar_from_right,
+                joint_names_12=joint_names_12, ik_context=ik_context, collision_fn=search_collision_fn,
+                position_res=position_res, rotation_res=rotation_res,
+                joint_continuity_threshold_rad=joint_continuity_threshold_rad, max_time=max_time,
+                random_seed=random_seed)
+            seed_spent = perf_counter() - seed_start
+            if path_confs is not None:
+                planner_profile["outcome"] = "seed_" + info["seed_reuse"]["outcome"]
+        path_poses, path_confs = (path_poses, path_confs) if path_confs is not None else rrt_fn(
             robot=robot_puid,
             bar_body=bar_body,
             obstacle_bodies=obstacles,
@@ -1810,7 +1834,7 @@ def plan_constrained_dual_arm(
             feature_points=feature_points,
             position_res=position_res,
             rotation_res=rotation_res,
-            max_time=max_time,
+            max_time=max(1.0, max_time - seed_spent),
             max_iterations=max_iterations,
             max_attempts=max_attempts,
             random_seed=random_seed,
@@ -1887,7 +1911,10 @@ def plan_constrained_dual_arm(
         # ! (_unless_end_moved), so the path ends where the search ended it.
         # The path as each step leaves it, for the dense check.
         stages = [("search", path_poses, path_confs)]
-        if enable_smoothing and path_confs is not None:
+        # * A carry used again as it was planned is smooth and rounded already: solving it again kept its bar path.
+        # * A repaired one is treated as a searched path.
+        as_planned = (info.get("seed_reuse") or {}).get("outcome") == "reused"
+        if enable_smoothing and path_confs is not None and not as_planned:
             smooth_profile: Dict[str, Any] = {}
             found, smooth_start = (path_poses, path_confs), perf_counter()
             path_poses, path_confs = smooth_dual_arm_pose_path(
@@ -1913,7 +1940,7 @@ def plan_constrained_dual_arm(
                                                        end_turns_free)
             stages.append(("smoothed", path_poses, path_confs))
 
-        if round_corners is not None and path_confs is not None:
+        if round_corners is not None and path_confs is not None and not as_planned:
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "round_corners", found, _round_corners(
                 info, round_corners, path_poses, path_confs, post_scene, search_collision_fn, feature_points,
@@ -1961,7 +1988,10 @@ def plan_constrained_dual_arm(
                 report["wall_s"] = perf_counter() - check_start
             path_poses, path_confs = kept
             info["path_poses"] = path_poses
-        if joint_collision_fn is not None and path_confs is not None and len(stages) > 1:
+        # * Steps that left the found path's rows as they were leave nothing to check again.
+        unchanged = path_confs is not None and len(path_confs) == len(stages[0][2]) and all(
+            np.array_equal(row, found_row) for row, found_row in zip(path_confs, stages[0][2]))
+        if joint_collision_fn is not None and path_confs is not None and len(stages) > 1 and not unchanged:
             # * The rows the steps after the search left, checked by compas_fab as the found path was.
             check_start = perf_counter()
             hit = next((index for index, conf in enumerate(path_confs) if joint_collision_fn(conf)), None)

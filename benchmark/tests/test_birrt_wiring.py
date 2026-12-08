@@ -344,6 +344,26 @@ def test_a_path_whose_rows_compas_fab_refuses_falls_back_to_the_found_path_split
     assert info["post_check"]["fallback"] == {"used": None, "failed": ["search, densified", "search"]}
 
 
+def test_search_margins_reach_the_fast_check_only_and_the_default_is_contact(monkeypatch):
+    """The margins a caller gives go to the search's fast check, as given; without them it is asked for none. The
+    roadmap and the stages without full collision refuse them."""
+    wiring = Wiring(monkeypatch)
+    free = lambda conf, *args: False  # noqa: E731
+    free.explain = lambda conf: []
+    asked = []
+    monkeypatch.setattr(api, "_search_collision_fn", lambda *args: asked.append(args[3:]) or free)
+    margins = {"margin": 0.01, "pair_margins": {frozenset(("bar", "floor")): 0.05}}
+    confs, info = wiring.plan(pinned=True, search_margins=margins)
+    assert confs is not None and asked == [(margins,)] and info["search_margins"] is True
+    # The search, and so every step after it, runs on that check.
+    assert wiring.asked["joint_collision_fn"] is free
+    confs, info = wiring.plan(pinned=True)
+    assert confs is not None and asked[1] == (None,) and info["search_margins"] is False
+    for refused in ({"backend": "prm"}, {"stage": 2}):
+        with pytest.raises(ValueError, match="search_margins"):
+            wiring.plan(pinned=True, search_margins=margins, **refused)
+
+
 def test_the_compas_fab_check_leaves_the_state_it_was_given_unchanged():
     template = RobotCellState(Frame.worldXY(), Configuration.from_revolute_values([0.5] * 12, joint_names=NAMES),
                               {}, {})

@@ -72,6 +72,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     arm_branches,
     arm_branches_near,
     compas_fab_check,
+    fast_collision_fn,
     expand_bar_pose,
     make_collision_fn,
     new_counters,
@@ -948,6 +949,40 @@ def test_the_fast_check_gives_compas_fab_verdicts_and_places_the_world_again(smo
         assert scene.planner.placed_for is not None
     assert all(fast == expected for fast, expected in verdicts)
     assert any(expected for _, expected in verdicts) and not all(expected for _, expected in verdicts)
+
+
+@needs_scene
+def test_the_fast_check_with_margins_refuses_what_comes_too_close(smoke):
+    """With margins the fast check refuses every posture the contact check refuses, and free ones that come within
+    a margin; a function is asked for them with the placed world, which measures for it."""
+    scene, _tools, entry = smoke
+    names = list(scene.problem.joint_names_12)
+    confs = _library_confs(entry)
+    rng = np.random.default_rng(1)
+    tests = list(confs) + [(1 - t) * confs[i] + t * confs[j]
+                           for (i, j), t in zip(rng.integers(0, len(confs), (60, 2)), rng.random(60))]
+    touching = fast_collision_fn(scene.planner, scene.template_state, names)
+    contact = [touching(conf) for conf in tests]
+    asked = []
+
+    def margins(world, joint_names):
+        # Every pair within 2 cm at the first posture, with its distance: the world measures like a core mirror.
+        asked.append((list(joint_names), world.search_check(joint_names, 0.02).distances(tests[0])))
+        return {"margin": 0.02, "self_margin": 0.0}
+
+    wide = fast_collision_fn(scene.planner, scene.template_state, names, margins)
+    kept = [wide(conf) for conf in tests]
+    assert asked[0][0] == names and all(0.0 <= distance < 0.02 for distance in asked[0][1].values())
+    assert all(far or not near for far, near in zip(kept, contact)) and not all(kept)
+    # A margin for the robot against itself too refuses more (a wrist and its tool sit within 2 cm of each other in
+    # some postures); margins of zero are the contact check.
+    both = fast_collision_fn(scene.planner, scene.template_state, names, {"margin": 0.02})
+    closer = [both(conf) for conf in tests]
+    assert all(near or not far for near, far in zip(closer, kept)) and sum(closer) > sum(contact)
+    zero = fast_collision_fn(scene.planner, scene.template_state, names, {"margin": 0.0})
+    assert [zero(conf) for conf in tests] == contact
+    with pytest.raises(ValueError, match="unknown key"):
+        fast_collision_fn(scene.planner, scene.template_state, names, {"clearance": 0.02})
 
 
 @needs_scene

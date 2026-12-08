@@ -181,17 +181,19 @@ def _build_cfab_collision_fn(planner, template_state, joint_names_12):
     return _fn
 
 
-def _search_collision_fn(planner, template_state, joint_names_12):
+def _search_collision_fn(planner, template_state, joint_names_12, margins=None):
     """``_build_cfab_collision_fn``'s check for the search, ~17x faster: the core's SearchCheck
     (``holding_prm.sampling.fast_collision_fn``).
 
     - It also checks each gripper against the other tools, and does not see two standing bodies that touch.
     - ``explain`` names the pairs by compas_fab's check.
     - ! Any compas_fab check in between makes its next call place the whole world again: do not mix them in a loop.
+    - With ``margins`` (``sampling.SearchMargins``) a pair closer than its margin collides too; ``explain`` then
+      names nothing for a pose that only comes too close.
     """
     from .holding_prm.sampling import fast_collision_fn
 
-    check = fast_collision_fn(planner, template_state, joint_names_12)
+    check = fast_collision_fn(planner, template_state, joint_names_12, margins)
 
     def _fn(conf_12, *_args, **_kw):
         return check(conf_12)
@@ -1261,6 +1263,7 @@ def plan_constrained_dual_arm(
     dense_check_step_deg: float = 0.0,
     sample_fn: Optional[Callable[[np.random.Generator], Any]] = None,
     goal_tree: Optional[Dict[str, Any]] = None,
+    search_margins: Optional[Any] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """Constrained dual-arm SE(3) RRT with a rigid bar grasp.
 
@@ -1280,6 +1283,12 @@ def plan_constrained_dual_arm(
       ! It must come from a search with the same bar, scene and collision check: its nodes are not checked again.
     - ``smooth_max_rows`` (None = no limit) ends the smoothing once that many rows were solved again and checked:
       unlike ``smooth_max_time`` (None = no limit), the same on any machine.
+    - ``search_margins`` (None = contact only; search backend, stage 3) makes the fast check count a pair closer
+      than its margin as a collision (``holding_prm.sampling.SearchMargins``: the core ``SearchCheck``'s ``margin``,
+      ``self_margin`` and ``pair_margins``, or a function giving them for the world the search runs in, with the
+      floor slab and the strict contacts). The search, the smoothing, the rounding, the densifying and the dense
+      check keep them; compas_fab's checks of the ends and of the rows stay contact only. ! Both ends must keep the
+      margins, or nothing is found: a caller clamps the pairs that are closer there.
 
     compas_fab's check judges the found path (``info["final_check"]``) and the rows of the finished one
     (``info["post_check"]``). When those collide, the found path comes back, split and dense checked as the dense
@@ -1462,6 +1471,8 @@ def plan_constrained_dual_arm(
         raise ValueError("the roadmap backend always plans with IK and full collision (stage 3)")
     if (goal_accept is not None or start_accept is not None) and backend != "prm":
         raise ValueError("goal_accept and start_accept are only asked by the roadmap backend")
+    if search_margins is not None and (backend != "birrt" or stage != 3):
+        raise ValueError("search_margins are only kept by the search backend with full collision (stage 3)")
     if strict_contacts:
         # * Plan again with the strict state. Nothing but the arguments is local yet.
         arguments = {name: value for name, value in locals().items()
@@ -1752,7 +1763,8 @@ def plan_constrained_dual_arm(
             joint_collision_fn = _build_cfab_collision_fn(
                 planner, start_state, joint_names_12,
             )
-            search_collision_fn = _search_collision_fn(planner, start_state, joint_names_12)
+            search_collision_fn = _search_collision_fn(planner, start_state, joint_names_12, search_margins)
+            info["search_margins"] = search_margins is not None
             info["joint_collision_backend"] = "cfab"
             info["search_collision_backend"] = "search_check"
 

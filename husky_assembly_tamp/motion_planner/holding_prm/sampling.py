@@ -30,7 +30,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from itertools import product
 from time import perf_counter
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pybullet as p
@@ -115,6 +115,19 @@ class _PlacedWorld:
         """The tool against tool pairs (newer cores' ``SearchCheck`` asks; older ones find the same themselves)."""
         return tool_pairs(self.state, list(self.client.tools_puids))
 
+    def search_check(self, joint_names: Sequence[str], margin: float = 0.0, self_margin: Optional[float] = None,
+                     pair_margins: Optional[Mapping[frozenset, float]] = None) -> SearchCheck:
+        """A check of this world with margins, as the core mirror's ``search_check``: for a ``margins`` callable of
+        :func:`fast_collision_fn` that measures the ends before it answers."""
+        return SearchCheck(self, joint_names, margin, self_margin, pair_margins)
+
+
+# * The margins of a fast check: the core ``SearchCheck``'s keywords (``margin``, ``self_margin``, ``pair_margins``),
+# * or a function that gives them once the world is placed, from the world (links are named "robot/<link>", tools
+# * and bodies by their names in the cell) and the twelve joint names. None checks contact only.
+SearchMargins = Union[Mapping[str, Any], Callable[[Any, Sequence[str]], Mapping[str, Any]]]
+MARGIN_KEYS = ("margin", "self_margin", "pair_margins")
+
 
 def _watch_placement(planner: PyBulletPlanner) -> None:
     """Count the planner's cell loads (``cell_loads``) and make ``placed_for`` forget which fast check placed the
@@ -136,8 +149,8 @@ def _watch_placement(planner: PyBulletPlanner) -> None:
     planner.placed_for, planner.cell_loads = None, 0
 
 
-def fast_collision_fn(planner: PyBulletPlanner, state: RobotCellState,
-                      joint_names_12: Sequence[str]) -> Callable[[Sequence[float]], bool]:
+def fast_collision_fn(planner: PyBulletPlanner, state: RobotCellState, joint_names_12: Sequence[str],
+                      margins: Optional[SearchMargins] = None) -> Callable[[Sequence[float]], bool]:
     """compas_fab's ``check_collision`` of ``state`` at any twelve arm joints, plus each gripper against every other
     shown tool (:func:`tool_pairs`), ~17x faster (the core's ``SearchCheck``).
 
@@ -146,22 +159,37 @@ def fast_collision_fn(planner: PyBulletPlanner, state: RobotCellState,
 
     - ! Two things standing still that touch are not reported (compas_fab reports them on every call).
     - ! Make a new check after the planner loads a cell again: this one refuses to run.
+    - With ``margins`` a pair closer than its margin collides too, though nothing touches (``SearchMargins``).
 
     Args:
         planner (PyBulletPlanner): the planner, with the cell loaded.
         state (RobotCellState): the state to check (base pose, attachments, hidden flags, allowances); not changed.
         joint_names_12 (Sequence[str]): the twelve arm joints, in the order of the values checked.
+        margins (Optional[SearchMargins]): what the pairs keep, metres; None: contact only.
 
     Returns:
         Callable[[Sequence[float]], bool]: ``conf12 -> True if colliding``.
+
+    Raises:
+        ValueError: with ``margins``, when a body rides on a tool (compas_fab's check has no margins), or for a
+            key that is not one of the ``SearchCheck``'s.
     """
     names = list(joint_names_12)
     if any(body.attached_to_tool and not body.is_hidden for body in state.rigid_body_states.values()):
+        if margins is not None:
+            raise ValueError("fast_collision_fn has no margins for a body carried on a tool.")
         # * SearchCheck moves only what hangs on a link: a body carried on a tool keeps compas_fab's check.
         return compas_fab_check(planner, state.copy(), names, {"verbose": False}, standing_only=False)
     _watch_placement(planner)
     planner.set_robot_cell_state(state)
-    check = SearchCheck(_PlacedWorld(planner, state), names)
+    world, kept = _PlacedWorld(planner, state), {}
+    if margins is not None:
+        kept = dict(margins(world, names) if callable(margins) else margins)
+        if unknown := sorted(set(kept) - set(MARGIN_KEYS)):
+            raise ValueError(f"margins: unknown key(s) {unknown}; SearchCheck takes {list(MARGIN_KEYS)}.")
+        # * A function may have measured the world at other joints: place it again before the pairs are resolved.
+        planner.set_robot_cell_state(state)
+    check = SearchCheck(world, names, **kept)
     planner.placed_for, loads = check, planner.cell_loads
 
     def collides(conf12: Sequence[float]) -> bool:

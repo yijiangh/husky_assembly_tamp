@@ -14,7 +14,8 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    ranked: a straight drive in first, then both ends with room to the joint limits, more room at the goal, the
    shorter drive, the nearer in joint space; with ``margins``, ends that keep the margins themselves come before
    those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is free: the listed poses are offered
-   with every roll, and so is the class's grid of midpoints.
+   with every roll, and so is the class's grid of midpoints. Pairs that turn a shoulder pan by more than
+   ``PAN_SWING`` come after a class's other pairs, whatever else ranks them.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?). An end refused on its own whole turns takes its goal posture out on any; from then on
@@ -111,6 +112,13 @@ DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
 #: ``POCKET_GAIN_M`` metres from one search to the next, after which the tree is given up as closed in: no more
 #: searches go to that goal posture.
 POCKET_WALKS, POCKET_GAIN_M = 1500, 0.01
+#: A pair whose goal has a shoulder pan further than this from its loading posture, radians, comes after its class's
+#: other pairs, not refused: it may be a bar's only carry. The arms swing past each other on such a carry. Of the
+#: 29 carries of 261208_fixed_height the five whose pan swept over 150 deg had pairs over 147 deg; no other pair
+#: was over 103 deg.
+PAN_SWING = float(np.radians(135.0))
+#: The two shoulder pans among the twelve joints.
+PAN_JOINTS = (0, 6)
 #: Rolls about the bar's axis every listed loading pose is offered with, degrees (``carry.ROLL_STEP_DEG`` apart).
 ROLLS_DEG = tuple(np.arange(-180.0, 180.0, ROLL_STEP_DEG))
 #: Joints closer than this, radians, are the same posture to ``goal_accept`` and ``start_accept``.
@@ -275,8 +283,8 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
 
     Returns:
         List[Dict[str, Any]]: per pair ``start`` (the loading posture), ``goal`` (the goal posture on the whole
-        turns nearest the start), ``goal_posture`` (its index in ``goals``) and ``joint_distance`` (between the
-        two, radians).
+        turns nearest the start), ``goal_posture`` (its index in ``goals``), ``joint_distance`` (between the
+        two, radians) and ``pan_travel`` (the further of the two shoulder pans between them, radians).
     """
     label = _kept_labels()
     pairs = []
@@ -287,7 +295,8 @@ def pair_up(starts: Sequence[Dict[str, Any]], goals: Sequence[Sequence[float]],
             if not any(label(arm, np.asarray(start["conf"], dtype=float)[part]).clear_differences(
                     label(arm, near[part])) for arm, part in ARM_SLICE.items()):
                 pairs.append({"start": start, "goal": near, "goal_posture": index,
-                              "joint_distance": l2(start["conf"], near)})
+                              "joint_distance": l2(start["conf"], near), "pan_travel": float(max(
+                                  abs(near[joint] - start["conf"][joint]) for joint in PAN_JOINTS))})
     return sorted(pairs, key=lambda pair: pair["joint_distance"])
 
 
@@ -544,7 +553,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches and,
         from a drive in that simulates the follower, ``drive_simulate_s`` and ``drive_trace_check_s``,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
-        posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``), ``margins`` (None at
+        posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``; ``pan_travel_deg``: how far
+        the further shoulder pan is from it to its goal on the whole turns nearest), ``margins`` (None at
         contact only, else ``plan_mm``, ``floor_mm``, ``own_arm_mm`` and ``wrist_1_mm``) and, for a carry planned with
         margins, ``keeps``: these margins, ``clamps`` (the pairs closer at an end of the picked pair and what they keep,
         ``ArmPlanMargins.clamped``), ``start_clamps`` (how many of them the loading posture has) and ``least_mm``
@@ -671,8 +681,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def add_tier(name: str) -> None:
         """Rule 3 for a class's next tier of loading poses: the pairs on a goal posture's IK solutions whose loading
-        posture leaves ``ROOM_M`` at the goal base, pose by pose, waiting for the drive in: poses with room to the
-        joint limits first, then more room at the goal, then the nearest the goal."""
+        posture leaves ``ROOM_M`` at the goal base, pose by pose, waiting for the drive in: poses with a pair that
+        does not swing a shoulder pan (``PAN_SWING``) first, then those with room to the
+        joint limits, then more room at the goal, then the nearest the goal."""
         cls, phase = classes[name], perf_counter()
         tier, poses = cls["tiers"].pop(0)
         starts = start_postures(tools, world_from_robot, poses, counters, pairable)
@@ -703,12 +714,15 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 pair["margins"], pair["clamps"] = rules.clamped(pair["start"]["near"],
                                                                 goals_near[pair["goal_posture"]])
                 pair["short"] = bool(pair["start"]["clamps"]) + bool(goals_clamps[pair["goal_posture"]])
+            # A pair that swings a shoulder pan most of a half turn comes after the class's others.
+            pair["swings"] = pair["pan_travel"] > PAN_SWING
             # More room first, in whole centimetres, up to enough.
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)
             by_pose.setdefault(pair["start"]["pose"], []).append(pair)
         cls["every"] += pairs
         cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=lambda group: min(
-            (pair["cramped"], pair["short"], pair["room_rank"], pair["joint_distance"]) for pair in group))
+            (pair["swings"], pair["cramped"], pair["short"], pair["room_rank"], pair["joint_distance"])
+            for pair in group))
         for key, more in (("poses", len(poses)), ("start_postures", free), ("room_refused", close),
                           ("pairs", len(pairs))):
             cls["tried"][key] += more
@@ -719,6 +733,10 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             + (f", {close} of them with less than {100 * ROOM_M:.0f} cm room at the goal (nearest: {nearest})"
                if close else "")
             + f", {len(pairs)} pair(s), from {len(by_pose)} pose(s)")
+        swinging = sum(1 for pair in pairs if pair["swings"])
+        if swinging:
+            log(f"[carry] {name}, {tier}: {swinging} of {len(pairs)} pair(s) turn a shoulder pan by more than "
+                f"{np.degrees(PAN_SWING):.0f} deg, they come last")
         if margins and starts:
             tight = sum(1 for start in starts if start["clamps"])
             most = ", ".join(f"{count}x {what}" for what, count in sorted(closer.items(), key=lambda item: -item[1])[:3])
@@ -745,8 +763,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def ask(name: str, count: int, again: bool = False) -> None:
         """Rule 2: ask the drive in about a class's next best waiting poses (``again``: about those refused for
-        lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked: a straight
-        drive first, ends with room to the joint limits, more room at the goal, the shorter drive, the nearer in
+        lack of time, with more time). The pairs of the poses it takes join the class's pairs, ranked: those that
+        do not swing a shoulder pan first, a straight
+        drive, ends with room to the joint limits, more room at the goal, the shorter drive, the nearer in
         joint space."""
         cls, tried = classes[name], classes[name]["tried"]
         source, passed = cls["late"] if again else cls["waiting"], 0
@@ -773,8 +792,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             for pair in group:
                 pair["ease"] = (not drive.get("direct", False), drive.get("length_m", 0.0))
             cls["pairs"] = sorted(cls["pairs"] + group, key=lambda pair: (
-                pair["ease"][0], pair["cramped"], pair["short"], pair["room_rank"], pair["ease"][1],
-                pair["joint_distance"]))
+                pair["swings"], pair["ease"][0], pair["cramped"], pair["short"], pair["room_rank"],
+                pair["ease"][1], pair["joint_distance"]))
         tried["drive_passed"] += passed
         if asked:
             log(f"[carry] {name}: the drive in takes {passed} of {asked} loading pose(s) asked"
@@ -935,6 +954,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             if confs is not None:
                 record["start"] = {**what, "midpoint": start["midpoint"], "roll_deg": start["roll_deg"],
                                    "joint_distance": pair["joint_distance"], "near_a_joint_limit": pair["cramped"],
+                                   "pan_travel_deg": float(np.degrees(pair["pan_travel"])),
                                    "room_m": start["room_m"], "search_limit_s": float(limit),
                                    "searches_before": record["searches"] - 1}
                 if margins:

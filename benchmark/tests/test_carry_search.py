@@ -790,6 +790,38 @@ def test_more_room_at_the_goal_is_asked_about_and_searched_first(monkeypatch):
         assert carry.asked[:2] == [("start", "near"), ("start", "far")]
 
 
+def test_a_pair_that_swings_a_shoulder_pan_is_asked_about_and_searched_after_the_others(monkeypatch):
+    """B52 on 8 Dec: its carry turned the left shoulder pan by 202 deg, the arms swinging past each other."""
+    swung = POSTURE.copy()
+    swung[0] -= np.radians(140.0)  # the left pan; the same IK solutions, and within the pan's limits
+    lines = []
+    carry = Carry(monkeypatch, {"listed": [start("swings", conf=swung), start("far", pose=1, conf=POSTURE - 0.2)]})
+    # With more room at the goal "swings" would go first (as in the test above).
+    carry.room = {"swings": 0.08, "far": 0.06}
+    carry.connects = {"swings": 3.0}
+    confs, info = carry.plan(log=lines.append)
+    assert carry.asked[:2] == [("start", "far"), ("start", "swings")]
+    assert carry.searched == [("far", 3.0), ("swings", 3.0)]
+    # It comes last, but is not refused: it gives the carry when the others give none, and the record says its turn.
+    assert confs is not None and info["carry_search"]["start"]["label"] == "swings"
+    assert info["carry_search"]["start"]["pan_travel_deg"] == pytest.approx(140.0 + np.degrees(0.1))
+    assert "1 of 2 pair(s) turn a shoulder pan by more than 135 deg, they come last" in "\n".join(lines)
+    # Up to the limit a pan's turn does not rank: 120 deg goes first for its room.
+    swung[0] = POSTURE[0] - np.radians(120.0)
+    carry = Carry(monkeypatch, {"listed": [start("turns", conf=swung), start("far", pose=1, conf=POSTURE - 0.2)]})
+    carry.room = {"turns": 0.08, "far": 0.06}
+    carry.plan()
+    assert carry.asked[:2] == [("start", "turns"), ("start", "far")]
+
+
+def test_a_pairs_pan_travel_is_the_further_of_its_two_shoulder_pans():
+    first = POSTURE.copy()
+    first[[0, 6]] += [-0.4, 1.3]
+    first[LEFT_ELBOW] += 0.05  # another joint does not count
+    pair, = carry_search.pair_up([start("a", conf=first)], [POSTURE], arm_limits())
+    assert pair["pan_travel"] == pytest.approx(1.3) and carry_search.PAN_JOINTS == (0, 6)
+
+
 def test_the_drive_in_is_asked_about_a_few_poses_first_and_about_more_before_each_further_round(monkeypatch):
     many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
     carry = Carry(monkeypatch, {"listed": many})

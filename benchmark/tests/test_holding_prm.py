@@ -649,8 +649,9 @@ def test_a_plans_carry_is_kept_beside_its_roadmap(tmp_path):
         "B21_J_load": {"status": "not_planned"}}}
     summary = {"drive_in": {"station": [3.0, 0.5, -np.pi / 2], "points": [[3.0, 0.5, -1.57]]},
                "follow_on": {"insert_joints": {"j0": 0.6}, "retreat_joints": {"j0": 0.7}},
-               "prm": {"start": {"carry": "back"}}}
+               "prm": {"start": {"carry": "back", "forward_reach_m": 0.45}}}
     carry = carry_from_plan(record, summary, "demo")
+    assert carry["loading_reach_m"] == 0.45 and carry_from_plan(record, None, "demo")["loading_reach_m"] is None
     assert carry["loading_class"] == "back" and carry_from_plan(record, None, "demo")["loading_class"] is None
     assert (carry["action"], carry["movement"], carry["process"]) == ("B21_J", "B21_J_transfer", "demo")
     assert carry["station"] == pytest.approx([3.0, 0.5, 270.0]) and carry["path"][-1] == [0.5] * 12

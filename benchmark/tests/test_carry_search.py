@@ -992,6 +992,18 @@ def test_a_goal_posture_the_follow_on_refuses_when_asked_for_its_room_is_not_sea
     assert info["carry_search"]["goal"]["room_m"] == {"0": 0.03}
 
 
+def test_of_loading_poses_that_rank_the_same_the_one_with_the_bar_nearer_the_base_comes_first(monkeypatch):
+    """B20 on 8 Dec, carried 0.65 m ahead of the base, was on the edge of tipping forward; 0.45 m did as well."""
+    far, near = start("far"), start("near", pose=1)
+    far["midpoint"], near["midpoint"] = [0.65, 0.0, 1.0], [0.45, 0.0, 1.0]
+    carry = Carry(monkeypatch, {"listed": [far, near]})
+    carry.connects = {"far": 3.0, "near": 3.0}
+    confs, info = carry.plan()
+    # "far" is the nearer in joint space, and was first before.
+    assert confs is not None and carry.searched == [("near", 3.0)]
+    assert info["carry_search"]["start"]["forward_reach_m"] == pytest.approx(0.45)
+
+
 def test_without_the_authored_posture_among_the_free_goal_postures_none_comes_first(monkeypatch):
     carry, confs, record, said = authored_first(monkeypatch, reference=POSTURE + 0.5)
     assert confs is not None and record["goal"]["authored"] is None and record["goal"]["nearest_authored"] == 1

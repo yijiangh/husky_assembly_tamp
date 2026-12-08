@@ -37,7 +37,8 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
         Dict[str, Any]: ``format``, ``process``, ``action``, ``movement``, ``robot``, ``joint_names``, ``path``
         (twelve joints a row, the loading posture first), ``base`` (the base pose it was planned at: position and
         quaternion, seven numbers), ``loading_class`` (the loading pose's class: "horizontal", "vertical" or
-        "back"; None when not known), ``station`` ([x, y, yaw in degrees], or None when the drive in was not
+        "back"; None when not known), ``loading_reach_m`` (how far ahead of the base the bar's midpoint is at
+        loading, metres; None when not known), ``station`` ([x, y, yaw in degrees], or None when the drive in was not
         checked), ``drive_path`` ([[x, y, yaw in radians], ...]), ``followed`` (whether the drive in was checked
         as the base's follower, simulated, drives it; None when not known), ``insert_joints``, ``retreat_joints``,
         ``keeps`` (what the path keeps from the pairs of parts, from the BiRRT planned with margins: ``plan_mm``,
@@ -65,6 +66,7 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
         "path": [[float(value) for value in row] for row in trajectory["positions"]],
         "base": [float(value) for value in result["bases"][robot]],
         "loading_class": start.get("carry") or None,
+        "loading_reach_m": start.get("forward_reach_m"),
         "station": None if station is None else [float(station[0]), float(station[1]),
                                                  math.degrees(float(station[2])) % 360.0],
         "drive_path": drive.get("points"), "followed": drive.get("followed"),

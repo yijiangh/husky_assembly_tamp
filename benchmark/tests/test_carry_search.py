@@ -237,6 +237,8 @@ class Carry:
             ("goal posture", index) for one asked about before a search.
         seeds_file: when set, each search adds a line "label seed searches" to this file, the last how many
             searches made the goal tree it was handed (0 for none).
+        near: label of a loading posture, or index of a goal posture -> its pairs closer than their margins, with
+            how close (``plan(margins=True)``); ``margins``: per search, the margins it was handed.
     """
 
     def __init__(self, monkeypatch, tiers=None):
@@ -249,7 +251,11 @@ class Carry:
         self.searched, self.asked, self.solved, self.ends_asked = [], [], [], []
         self.seeds_file = None
         self.room = {}  # label -> its room at the goal, metres; ``ROOM_ENOUGH_M`` when not given
+        self.near, self.margins = {}, []
         self.now = 0.0
+        monkeypatch.setattr(carry_search, "_PlacedWorld", self.world)
+        monkeypatch.setattr(carry_search, "least_distances", lambda rules, path, step: {
+            "self": {"mm": 12.0, "pair": ["robot/a", "robot/b"], "row": len(path) - 1}})
         monkeypatch.setattr(carry_search, "perf_counter", lambda: self.now)
         monkeypatch.setattr(carry_search, "strict_carry_state", lambda state: (state, [("bar", "mate")]))
         monkeypatch.setattr(carry_search, "floor_added", self.floor)
@@ -272,6 +278,24 @@ class Carry:
     @contextmanager
     def floor(self, planner, state):
         yield state
+
+    def world(self, planner, state):
+        """The placed world the margins measure in: a robot with a tool on its left arm and a held bar."""
+        def near(conf):
+            off = [np.abs((np.asarray(conf) - goal + np.pi) % TURN - np.pi).max() for goal in self.goals]
+            key = int(np.argmin(off)) if min(off) < 1e-9 else self.label_of(conf)
+            return {tuple(sorted(pair)): distance for pair, distance in self.near.get(key, {}).items()}
+
+        return SimpleNamespace(
+            robot_id="robot", cell=SimpleNamespace(
+                robot_model=SimpleNamespace(links=[SimpleNamespace(name="left_ur_arm_wrist_1_link")]),
+                get_end_effector_link_name=lambda group: "left_ur_arm_tool0"),
+            state=SimpleNamespace(
+                tool_states={"tool": SimpleNamespace(is_hidden=False, attached_to_group="left")},
+                rigid_body_states={name: SimpleNamespace(is_hidden=False, attached_to_link=link)
+                                   for name, link in (("bar", "left_ur_arm_tool0"), ("built", None))}),
+            search_check=lambda names, margin=0.0, self_margin=None, pair_margins=None: SimpleNamespace(
+                distances=near))
 
     def goal_postures(self, tools, pose, turns, counters):
         counters["endpoint_pairs"] = self.branch_pairs
@@ -303,6 +327,7 @@ class Carry:
         posture = int(np.argmin([np.abs((np.asarray(goal_conf) - goal + np.pi) % TURN - np.pi).max()
                                  for goal in self.goals]))
         self.trees.append(options["goal_tree"])
+        self.margins.append(options.get("search_margins"))
         if posture in self.stuck:
             self.now += max_time
             searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
@@ -1012,3 +1037,82 @@ def test_the_latest_stage_that_is_free_between_its_rows_is_kept():
     assert report["failed"][0]["pairs"] == [("bar", "post")]
     kept, report = api._latest_dense_free(stages, lambda dense: [True] * len(dense), 1.0, lambda conf: [])
     assert kept is None and not report["ok"] and len(report["failed"]) == 2
+
+
+# -----------------------------------------------------------------------------
+# * The monitor's arm plan margins
+# -----------------------------------------------------------------------------
+
+WRIST = "robot/left_ur_arm_wrist_1_link"
+
+
+def test_without_margins_the_searches_are_contact_only_and_nothing_is_measured(monkeypatch):
+    carry = Carry(monkeypatch)
+    monkeypatch.setattr(carry_search, "_PlacedWorld", lambda *args: pytest.fail("measured without margins"))
+    carry.connects, carry.near = {"b": 3.0}, {"a": {("bar", "built"): 0.002}}
+    confs, info = carry.plan()
+    assert confs is not None and carry.margins == [None, None]
+    record = info["carry_search"]
+    assert record["margins"] is None and "keeps" not in record and "margins_s" not in record["timings"]
+
+
+def test_with_margins_each_search_keeps_them_clamped_where_its_own_ends_are_closer(monkeypatch):
+    carry = Carry(monkeypatch)
+    # "a" holds the bar 2.2 mm from a built bar and its tool 0.3 mm from its own wrist; the goal posture has the bar
+    # 4 mm from the built bar; "b" keeps the margins.
+    carry.connects = {"a": 10.0}
+    carry.near = {"a": {("bar", "built"): 0.0022, ("tool", WRIST): 0.0003}, 0: {("bar", "built"): 0.004}}
+    lines = []
+    confs, info = carry.plan(margins=True, log=lines.append)
+    # A pair closer at an end is clamped, not refused: "a" is searched, and gives the carry.
+    assert confs is not None and info["carry_search"]["start"]["label"] == "a"
+    by_label = dict(zip([label for label, _ in carry.searched], carry.margins))
+    built, own = frozenset(("bar", "built")), frozenset(("tool", WRIST))
+    assert by_label["a"]["margin"] == by_label["b"]["margin"] == 0.01
+    assert by_label["a"]["pair_margins"] == {built: pytest.approx(0.002), own: 0.0}
+    # "b" is clamped by the goal posture only, and a tool keeps its half millimetre from its own arm.
+    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0005}
+    keeps = info["carry_search"]["keeps"]
+    assert (keeps["plan_mm"], keeps["floor_mm"], keeps["own_arm_mm"]) == (10.0, 50.0, 0.5)
+    assert keeps == {**info["carry_search"]["margins"], "start_clamps": 2, "least_mm": {
+        "self": {"mm": 12.0, "pair": ["robot/a", "robot/b"], "row": 1}}, "clamps": [
+        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 0.5, "own_arm": True},
+        {"pair": ["bar", "built"], "kept_mm": pytest.approx(2.0), "usual_mm": 10.0, "own_arm": False}]}
+    assert "margins_s" in info["carry_search"]["timings"]
+    said = "\n".join(lines)
+    assert "goal posture 0: closer than the margins for bar - built 3.5 mm (usual 10)" in said
+    assert "listed: 1 of 2 loading posture(s) keep the margins; closer for: " in said
+    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 0.5), bar - built 2 mm (usual 10)" in said
+
+
+def test_with_margins_ends_that_keep_them_are_asked_about_and_searched_first(monkeypatch):
+    tiers = {"listed": [start("near"), start("far", pose=1, conf=POSTURE - 0.2)]}
+    carry = Carry(monkeypatch, tiers)
+    carry.near = {"near": {("bar", "built"): 0.002}}
+    carry.plan(margins=True)
+    # Nearer the goal posture, "near" would go first; it has a pair closer than its margin, "far" has none.
+    assert carry.asked[:2] == [("start", "far"), ("start", "near")]
+    assert carry.searched[:2] == [("far", 3.0), ("near", 3.0)]
+    carry = Carry(monkeypatch, tiers)
+    carry.near = {"near": {("bar", "built"): 0.002}}
+    carry.plan()
+    assert carry.asked[:2] == [("start", "near"), ("start", "far")]
+
+
+def test_a_goal_tree_is_grown_on_only_by_a_search_whose_pairs_keep_no_more(monkeypatch):
+    def searches(near):
+        carry = Carry(monkeypatch, {"listed": [start("a"), start("b", pose=1)]})
+        carry.stuck, carry.near = {0}, near
+        carry.plan(margins=True)
+        return [label for label, _ in carry.searched][:2], carry.trees[:2]
+
+    # A goal tree's nodes are not checked again. "b" keeps the margins and "a" has its bar 2 mm from a built bar:
+    # "a" grows on from the tree "b" left, whose nodes keep the centimetre.
+    assert searches({"a": {("bar", "built"): 0.0022}}) == (["b", "a"], [None, {"searches": 1}])
+    # "b" has its tool close to its wrist instead: the nodes "a" grew may be closer there than "b" may come.
+    assert searches({"a": {("bar", "built"): 0.0022}, "b": {("tool", WRIST): 0.0002}}) == (["a", "b"], [None, None])
+    looser = {"margin": 0.01, "pair_margins": {frozenset("ab"): 0.002}}
+    stricter = {"margin": 0.01, "pair_margins": {}}
+    assert carry_search._covers(stricter, looser) and not carry_search._covers(looser, stricter)
+    assert carry_search._covers(None, None) and carry_search._covers(looser, None)
+    assert not carry_search._covers(None, looser)

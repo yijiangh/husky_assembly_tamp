@@ -12,7 +12,8 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
 3. Within a class the loading pose is picked by the goal: its posture must be on the same IK solutions
    (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base. Pairs are
    ranked: a straight drive in first, then both ends with room to the joint limits, more room at the goal, the
-   shorter drive, the nearer in joint space. The roll about the bar's axis is free: the listed poses are offered
+   shorter drive, the nearer in joint space; with ``margins``, ends that keep the margins themselves come before
+   those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is free: the listed poses are offered
    with every roll, and so is the class's grid of midpoints.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
@@ -64,10 +65,18 @@ from husky_assembly_tamp.motion_planner.holding_prm.holding import (
 )
 from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
     WorkerTools,
+    _PlacedWorld,
     expand_bar_pose,
     fast_collision_fn,
     new_counters,
     room_fn,
+)
+from husky_assembly_tamp.motion_planner.plan_margins import (
+    FLOOR_MARGIN,
+    OWN_ARM_MARGIN,
+    PLAN_MARGIN,
+    ArmPlanMargins,
+    least_distances,
 )
 from husky_assembly_tamp.motion_planner.ssik_ik import ARM_SLICE, rebranch_toward_seed, roomiest_turns
 
@@ -114,6 +123,8 @@ SEARCH_ITERATIONS = 1000000
 #: Seconds a forked copy may take beyond its search's time limit (the steps after the search, the checks of the
 #: ends) before it is taken to hang and is ended.
 CHILD_ALLOWANCE_S = 300.0
+#: With margins, a found path's least distances are measured at joint steps of this, radians (``record["keeps"]``).
+KEEPS_STEP_RAD = 0.005
 #: What became of a class, from least to most progress; the furthest any class got is the plan's failure.
 OUTCOMES = {"no_loading_posture": "carry_no_loading_posture", "no_goal_match": "carry_no_start_on_goal_solutions",
             "no_room": "carry_no_room_at_goal", "goals_refused": "carry_goals_refused",
@@ -463,7 +474,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
                max_time: float = 180.0, pair_times: Sequence[float] = PAIR_TIMES,
                class_order: Optional[Sequence[str]] = CLASS_ORDER, grid_step_m: float = 0.3,
                random_seed: Optional[int] = None, log: Callable[[str], None] = print, processes: int = 1,
-               **search_options: Any) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
+               margins: bool = False, **search_options: Any) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
     """Plan a bar's carry with the BiRRT from a loading posture to the goal pose, both ends picked here.
 
     Planned strictly and over the floor, as ``api.plan_constrained_dual_arm`` does by default. A loading posture is
@@ -505,6 +516,11 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             made side by side with one that grew the goal tree of its goal posture is made again, from that tree,
             and so are those after it; nothing of their first making counts. A forked search that fails is searched
             here; one still running ``CHILD_ALLOWANCE_S`` past its limit is ended and its pair dropped.
+        margins (bool): plan with the monitor's arm plan margins (``plan_margins``): each search keeps them, with
+            the pairs that are closer at its loading posture or its goal posture clamped to what they have there,
+            and pairs whose two ends keep the margins themselves are asked about and searched before the others
+            (after a straight drive in and room to the joint limits). A goal tree grown locally is grown on only
+            by a search whose pairs keep no more. False: contact only.
         **search_options: handed to ``api.plan_constrained_dual_arm`` (``position_res``, ``round_corners``,
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
@@ -527,7 +543,12 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches and,
         from a drive in that simulates the follower, ``drive_simulate_s`` and ``drive_trace_check_s``,
         ``search_s``, ``follow_on_s``, ``post_process_s``, ``total_s``) and ``start`` (the picked loading
-        posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``), and with
+        posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``), ``margins`` (None at
+        contact only, else ``plan_mm``, ``floor_mm`` and ``own_arm_mm``) and, for a carry planned with margins,
+        ``keeps``: the three margins, ``clamps`` (the pairs closer at an end of the picked pair and what they keep,
+        ``ArmPlanMargins.clamped``), ``start_clamps`` (how many of them the loading posture has) and ``least_mm``
+        (per class of pairs the least distance along the path, measured every ``KEEPS_STEP_RAD``,
+        ``plan_margins.least_distances``; ``timings["margins_s"]``), and with
         ``path_least_room``: where the path comes closest to a joint limit (``joint``, ``row``, ``value_deg``,
         ``room_deg``, and ``near`` when under ``api.NEAR_LIMIT_WARN_RAD``; reported only).
         Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
@@ -546,7 +567,7 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
                                       Verdicts(goal_accept), Verdicts(start_accept), float(max_time), pair_times,
                                       class_order, grid_step_m,
                                       int(np.random.default_rng(random_seed).integers(2 ** 31)), log,
-                                      search_options, max(1, int(processes)), ahead)
+                                      search_options, max(1, int(processes)), ahead, bool(margins))
     finally:
         for child in ahead.values():
             child.stop()
@@ -565,11 +586,11 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
 def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, home_conf, goal_verdict: Verdicts,
                 start_verdict: Verdicts, max_time: float, pair_times, class_order, grid_step_m: float, seed: int, log,
                 search_options: Dict[str, Any], processes: int,
-                ahead: Dict[Any, _Child]) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
+                ahead: Dict[Any, _Child], margins: bool = False) -> Tuple[Optional[List[np.ndarray]], Dict[str, Any]]:
     """:func:`plan_carry` in the strict state with the floor; the record's reasons and total time are added there.
     ``ahead`` holds the drive searches running in forked children, for the caller to end."""
     timings = {"enumerate_s": 0.0, "drive_in_s": 0.0, "drive_first_s": 0.0, "search_s": 0.0, "follow_on_s": 0.0,
-               "post_process_s": 0.0}
+               "post_process_s": 0.0, **({"margins_s": 0.0} if margins else {})}
     record: Dict[str, Any] = {"timings": timings, "classes": {}, "searches": 0, "routes_found": 0,
                               "max_time": max_time, "pair_times": [float(limit) for limit in pair_times],
                               "class_order": None if class_order is None else list(class_order)}
@@ -586,8 +607,19 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     goals = [posture["conf"] for posture in expand_bar_pose(tools, world_from_bar_goal,
                                                             [("home", list(home_conf))], counters)]
     record["goal"] = {"branch_pairs": int(counters.get("endpoint_pairs", 0)), "free": len(goals)}
+    # * With margins: how close each goal posture's pairs are, for the clamps of the searches to it.
+    rules = ArmPlanMargins(_PlacedWorld(planner, state), names) if margins else None
+    goals_near = [rules.distances(goal) for goal in goals] if margins else []
+    record["margins"] = None if not margins else {
+        "plan_mm": 1e3 * PLAN_MARGIN, "floor_mm": 1e3 * FLOOR_MARGIN, "own_arm_mm": 1e3 * OWN_ARM_MARGIN}
     timings["enumerate_s"] += perf_counter() - phase
     log(f"[carry] goal pose: {len(goals)} free posture(s) of {record['goal']['branch_pairs']} branch pair(s)")
+    if margins:
+        log(f"[carry] paths keep {_margins_text()}; a pair closer at a search's start or goal keeps what it has there")
+        for index, near in enumerate(goals_near):
+            clamps = rules.clamped(near)[1]
+            log(f"[carry] goal posture {index}: " + (f"closer than the margins for {_clamps_text(clamps)}"
+                                                     if clamps else "keeps the margins"))
     if not goals:
         return None, info
     base_frame = getattr(state, "robot_base_frame", None)
@@ -654,15 +686,28 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         starts = [start for start in starts if start["room_m"] >= ROOM_M]
         pairs = pair_up(starts, goals, model.limits)
         by_pose: Dict[int, List[Dict[str, Any]]] = {}
+        closer: Dict[str, int] = {}
+        for start in starts if margins else ():
+            start["near"] = rules.distances(start["conf"])
+            start["clamps"] = rules.clamped(start["near"])[1]
+            for clamp in start["clamps"]:
+                closer[" - ".join(clamp["pair"])] = closer.get(" - ".join(clamp["pair"]), 0) + 1
         for pair in pairs:
             pair["cramped"] = bool(api._near_limits(pair["start"]["conf"], names)
                                    or api._near_limits(pair["goal"], names))
+            # Ends that keep the margins themselves rank first; without margins all rank the same.
+            pair["short"] = 0
+            if margins:
+                pair["margins"], pair["clamps"] = rules.clamped(pair["start"]["near"],
+                                                                goals_near[pair["goal_posture"]])
+                pair["short"] = _short(pair["start"]["clamps"]) + _short(rules.clamped(
+                    goals_near[pair["goal_posture"]])[1])
             # More room first, in whole centimetres, up to enough.
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)
             by_pose.setdefault(pair["start"]["pose"], []).append(pair)
         cls["every"] += pairs
         cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=lambda group: min(
-            (pair["cramped"], pair["room_rank"], pair["joint_distance"]) for pair in group))
+            (pair["cramped"], pair["short"], pair["room_rank"], pair["joint_distance"]) for pair in group))
         for key, more in (("poses", len(poses)), ("start_postures", free), ("room_refused", close),
                           ("pairs", len(pairs))):
             cls["tried"][key] += more
@@ -673,6 +718,11 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             + (f", {close} of them with less than {100 * ROOM_M:.0f} cm room at the goal (nearest: {nearest})"
                if close else "")
             + f", {len(pairs)} pair(s), from {len(by_pose)} pose(s)")
+        if margins and starts:
+            tight = sum(1 for start in starts if start["clamps"])
+            most = ", ".join(f"{count}x {what}" for what, count in sorted(closer.items(), key=lambda item: -item[1])[:3])
+            log(f"[carry] {name}, {tier}: {len(starts) - tight} of {len(starts)} loading posture(s) keep the margins"
+                + (f"; closer for: {most}" if tight else ""))
 
     def drive_ahead(confs: Sequence[Sequence[float]], again: bool = False) -> None:
         """Start the drive searches of the postures asked about after the first of ``confs``, the one asked now,
@@ -722,7 +772,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             for pair in group:
                 pair["ease"] = (not drive.get("direct", False), drive.get("length_m", 0.0))
             cls["pairs"] = sorted(cls["pairs"] + group, key=lambda pair: (
-                pair["ease"][0], pair["cramped"], pair["room_rank"], pair["ease"][1], pair["joint_distance"]))
+                pair["ease"][0], pair["cramped"], pair["short"], pair["room_rank"], pair["ease"][1],
+                pair["joint_distance"]))
         tried["drive_passed"] += passed
         if asked:
             log(f"[carry] {name}: the drive in takes {passed} of {asked} loading pose(s) asked"
@@ -743,10 +794,14 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             return why_not
 
         called, asked_before = perf_counter(), goal_verdict.seconds + start_verdict.seconds
+        pocket = grown.get(pair["goal_posture"], {})
+        # A goal tree's nodes are not checked again: with margins it is grown on only by a search whose pairs keep
+        # no more than the pairs of the search that grew it.
+        tree = pocket.get("tree") if _covers(pocket.get("margins"), pair.get("margins")) else None
         confs, found = api.plan_constrained_dual_arm(
             planner, api._state_with_conf12(state, pair["start"]["conf"], names), active_bar_id=active_bar_id,
             goal_conf=pair["goal"], goal_turns_free=True, accept_found=accept, floor=False, strict_contacts=False,
-            goal_tree=grown.get(pair["goal_posture"], {}).get("tree"),
+            goal_tree=tree, search_margins=pair.get("margins"),
             **{"max_time": limit, "max_attempts": 1, "max_iterations": SEARCH_ITERATIONS,
                "random_seed": seed, **search_options})
         done = perf_counter()
@@ -868,7 +923,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 farther = local["reach_m"] > pocket["reach_m"] + POCKET_GAIN_M
                 pocket["walks"] = 0 if farther else pocket["walks"] + local["walks"]
                 if local["reach_m"] > pocket["reach_m"]:
-                    pocket.update(tree=found["profile"]["local_tree"], reach_m=local["reach_m"], out=local["out"])
+                    pocket.update(tree=found["profile"]["local_tree"], reach_m=local["reach_m"], out=local["out"],
+                                  margins=pair.get("margins"))
                 if closed(pair) and not ends.get(index):
                     log(f"[carry] goal posture {index}: the goal tree got no farther than {pocket['reach_m']:.2f} m "
                         f"in {pocket['walks']} local walks, no more searches go to it")
@@ -880,6 +936,17 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                                    "joint_distance": pair["joint_distance"], "near_a_joint_limit": pair["cramped"],
                                    "room_m": start["room_m"], "search_limit_s": float(limit),
                                    "searches_before": record["searches"] - 1}
+                if margins:
+                    measured = perf_counter()
+                    record["keeps"] = {**record["margins"], "clamps": pair["clamps"],
+                                       "start_clamps": len(start["clamps"]),
+                                       "least_mm": least_distances(rules, confs, KEEPS_STEP_RAD)}
+                    timings["margins_s"] += perf_counter() - measured
+                    log(f"[carry] the path keeps {_margins_text()}"
+                        + (f", but only {_clamps_text(pair['clamps'])}: an end is that close" if pair["clamps"]
+                           else "") + "; least distances along it: "
+                        + ", ".join(f"{name} {least['mm']:.1f} mm"
+                                    for name, least in sorted(record["keeps"]["least_mm"].items())))
                 return confs, found
             if marks.get("refused") == "goal":
                 pair["dropped"] = True
@@ -1022,6 +1089,36 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         log(f"[carry] {name}: {class_text(tried)}")
     finish_times()
     return None, info
+
+
+def _margins_text() -> str:
+    """The margins in words."""
+    return (f"{1e3 * PLAN_MARGIN:g} mm from everything, {1e3 * FLOOR_MARGIN:g} mm from the floor, a tool "
+            f"{1e3 * OWN_ARM_MARGIN:g} mm from its own arm")
+
+
+def _clamps_text(clamps: Sequence[Dict[str, Any]], most: int = 4) -> str:
+    """Clamped pairs in words, closest first: "a - b 1.5 mm (usual 10), ... and 2 more"."""
+    shown = [f"{' - '.join(clamp['pair'])} {clamp['kept_mm']:g} mm (usual {clamp['usual_mm']:g})"
+             for clamp in clamps[:most]]
+    return ", ".join(shown) + (f" and {len(clamps) - most} more" if len(clamps) > most else "")
+
+
+def _short(clamps: Sequence[Dict[str, Any]]) -> int:
+    """1 when an end has a pair closer than its margin, else 0."""
+    return int(bool(clamps))
+
+
+def _covers(grown_with: Optional[Dict[str, Any]], wanted: Optional[Dict[str, Any]]) -> bool:
+    """Whether nodes checked with the margins ``grown_with`` keep the margins ``wanted`` too (both the
+    ``SearchCheck`` keywords of ``ArmPlanMargins.clamped``; None: contact only)."""
+    if wanted is None or grown_with is wanted:
+        return True
+    if grown_with is None:
+        return False
+    had, want = grown_with["pair_margins"], wanted["pair_margins"]
+    return grown_with["margin"] >= wanted["margin"] and all(
+        had.get(pair, grown_with["margin"]) >= want.get(pair, wanted["margin"]) for pair in set(had) | set(want))
 
 
 def class_text(tried: Dict[str, Any]) -> str:

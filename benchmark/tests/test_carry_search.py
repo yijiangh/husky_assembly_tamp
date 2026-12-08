@@ -252,6 +252,8 @@ class Carry:
         self.seeds_file = None
         self.room = {}  # label -> its room at the goal, metres; ``ROOM_ENOUGH_M`` when not given
         self.near, self.margins = {}, []
+        # Per search, the goal posture it went to; only_goal: the one goal posture searches connect to (None: any).
+        self.goals_searched, self.only_goal = [], None
         self.now = 0.0
         monkeypatch.setattr(carry_search, "_PlacedWorld", self.world)
         monkeypatch.setattr(carry_search, "least_distances", lambda rules, path, step: {
@@ -328,6 +330,10 @@ class Carry:
                                  for goal in self.goals]))
         self.trees.append(options["goal_tree"])
         self.margins.append(options.get("search_margins"))
+        self.goals_searched.append(posture)
+        if self.only_goal not in (None, posture):
+            self.now += max_time
+            return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
         if posture in self.stuck:
             self.now += max_time
             searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
@@ -906,6 +912,52 @@ def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_be
     assert info["failure_reason"] == "carry_goals_refused"
     assert ("4 pair(s) left out for a goal posture the follow-on check refused on the whole turns asked"
             in info["carry_search"]["why"])
+
+
+def authored_first(monkeypatch, only_goal=None, reference=None):
+    """A plan with a vertical and a horizontal loading posture and two goal postures, the second the authored one
+    (given a wrist's whole turn away)."""
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical"), start("h", pose=1)]})
+    carry.goals, carry.only_goal = [POSTURE + 0.1, POSTURE + 0.12], only_goal
+    carry.connects = {"h": 3.0} if only_goal is None else {"v": 10.0, "h": 3.0}
+    if reference is None:
+        reference = POSTURE + 0.12
+        reference[LEFT_WRIST_3] -= TURN
+    lines = []
+    confs, info = carry.plan(class_order=("vertical", "horizontal"), goal_reference=reference, log=lines.append)
+    return carry, confs, info["carry_search"], "\n".join(lines)
+
+
+def test_the_authored_goal_posture_is_searched_to_first_in_every_class_before_any_other(monkeypatch):
+    """B20 on 8 Dec: its carry ended 204 deg from Rhino's posture, a forearm 3 cm over the floor; Rhino's had room."""
+    carry, confs, record, said = authored_first(monkeypatch)
+    # Vertical does not connect; horizontal does, to the authored posture: no search went to the other.
+    assert confs is not None and carry.goals_searched == [1, 1, 1]
+    assert carry.searched == [("v", 3.0), ("v", 10.0), ("h", 3.0)]
+    assert record["goal"]["authored"] == 1 and record["goal"]["nearest_authored_off_deg"] == pytest.approx(0.0)
+    assert record["start"]["label"] == "h" and record["start"]["goal_authored"] and record["start"]["goal_posture"] == 1
+    assert record["picked_because"] == "horizontal is the first class with a carry to the authored goal posture"
+    assert "goal posture 1 is the authored one: pairs that end on it are searched first" in said
+    assert "vertical: no carry to the authored goal posture (1 pair(s) end on it, 13 s of searches)" in said
+
+
+def test_the_other_goal_postures_get_their_turn_when_no_class_has_a_carry_to_the_authored_one(monkeypatch):
+    carry, confs, record, _said = authored_first(monkeypatch, only_goal=0)
+    # Both classes search to the authored posture first; then vertical, the wanted class, to the other.
+    assert carry.goals_searched == [1, 1, 1, 1, 0, 0]
+    assert [label for label, _limit in carry.searched] == ["v", "v", "h", "h", "v", "v"]
+    assert confs is not None and record["start"]["label"] == "v" and not record["start"]["goal_authored"]
+    assert record["picked_because"] == "vertical is the most wanted class"
+    # The authored posture had half of each class's time: 500 of 1000 s for the first class, 250 of the rest.
+    assert carry_search.AUTHORED_SHARE == 0.5
+
+
+def test_without_the_authored_posture_among_the_free_goal_postures_none_comes_first(monkeypatch):
+    carry, confs, record, said = authored_first(monkeypatch, reference=POSTURE + 0.5)
+    assert confs is not None and record["goal"]["authored"] is None and record["goal"]["nearest_authored"] == 1
+    assert "! no free goal posture is the authored one: the nearest, 1, is" in said
+    # As without a reference: each class in turn over all its pairs, the nearer goal posture first.
+    assert carry.goals_searched[:2] == [0, 1] and not record["start"]["goal_authored"]
 
 
 def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_nor_searched(monkeypatch):

@@ -600,7 +600,7 @@ def plan_carry(args) -> int:
                 class_order=class_order_for(args), grid_step_m=args.prm_walk_grid_step,
                 position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
                 round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg,
-                processes=args.processes, margins=args.margins)
+                processes=args.processes, margins=args.margins, goal_reference=authored)
         else:
             confs, info = plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed,
                                                  prm_options, follow, drive)

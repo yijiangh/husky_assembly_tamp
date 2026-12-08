@@ -513,8 +513,7 @@ def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(
 
 
 def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_in_turn(monkeypatch, tmp_path):
-    # Three postures of loading pose 1: "y"'s path is found and "y" cannot drive in, which drops "z"; side by side,
-    # "z" was searched already, as if not searched.
+    # Three postures of loading pose 1: "y" cannot drive in and is not searched, the others are.
     listed = [start("x", pose=1), start("y", pose=1), start("z", pose=1), start("w", pose=2)]
 
     def seeds(processes: int) -> dict:
@@ -530,9 +529,9 @@ def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_
         return out
 
     in_turn, side_by_side = seeds(1), seeds(3)
-    assert sorted(in_turn) == ["w", "x", "y"] and sorted(side_by_side) == ["w", "x", "y", "z"]
+    assert sorted(in_turn) == sorted(side_by_side) == ["w", "x", "z"]
     assert all(side_by_side[label] == got for label, got in in_turn.items())
-    assert len({got[0] for got in side_by_side.values()}) == 4
+    assert len({got[0] for got in side_by_side.values()}) == 3
 
 
 def test_searches_side_by_side_to_a_stuck_goal_posture_get_its_goal_tree_as_when_searched_in_turn(monkeypatch,
@@ -590,9 +589,8 @@ def test_a_search_made_again_leaves_nothing_of_its_first_making(monkeypatch, ref
 
 
 @pytest.mark.parametrize("connects", [{"b2": 3.0, "c": 3.0}, {"b2": 3.0}])
-def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refused(monkeypatch, connects):
-    # "b2", a second posture of pose 1, gets its path in a child and is taken there; asked here again, the drive in
-    # refuses it: the pose goes as when searched here, and the search goes on.
+def test_a_posture_the_drive_in_refuses_here_is_not_searched_in_another_process(monkeypatch, connects):
+    # "b2", a second posture of pose 1, would get its path in a child; the drive in refuses it here, before any search.
     carry = Carry(monkeypatch, {"listed": [start("a"), start("b", pose=1), start("b2", pose=1), start("c", pose=2)]})
     carry.connects = dict(connects)
     here, asked = os.getpid(), carry.__call__
@@ -600,11 +598,12 @@ def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refu
         "no path found in 8 s" if os.getpid() == here and self.label_of(conf) == "b2" else asked(conf)))
     confs, info = carry.plan(processes=3, random_seed=5)
     record = info["carry_search"]
-    assert [entry["label"] for entry in record["starts_rejected"]] == ["b2"]
+    asked = record["classes"]["horizontal/vertical/back"]["drive_in"]
+    assert [entry["label"] for entry in asked if not entry["passed"]] == ["b2"] and not record["starts_rejected"]
     if "c" in connects:
         assert confs is not None and record["start"]["label"] == "c"
     else:
-        assert confs is None and info["failure_reason"] == "carry_starts_refused"
+        assert confs is None and record["routes_found"] == 0
 
 
 def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_processes(monkeypatch):
@@ -898,16 +897,17 @@ def test_a_pose_refused_for_lack_of_time_is_asked_again_before_its_class_is_give
     assert confs is None and "1 of them refused for lack of time only, not proven" in info["carry_search"]["why"]
 
 
-def test_another_arm_posture_of_a_taken_pose_that_cannot_drive_in_takes_the_pose_out(monkeypatch):
-    # Two arm postures of loading pose 0: the nearest was asked about and taken, the other's path is found.
+def test_another_arm_posture_of_a_taken_pose_is_asked_about_itself_and_leaves_the_pose_in(monkeypatch):
+    # Two arm postures of loading pose 0: one drives in, the other, whose search would find a path, does not.
     nearest, twin = start("a", pose=0, conf=POSTURE + 0.05), start("a2", pose=0, conf=POSTURE + 0.02)
     carry = Carry(monkeypatch, {"listed": [nearest, twin, start("b", pose=1)]})
     carry.connects, carry.refuse_start = {"a2": 3.0, "b": 10.0}, {"a2"}
     confs, info = carry.plan()
     assert confs is not None
-    assert carry.searched == [("a", 3.0), ("a2", 3.0), ("b", 3.0), ("b", 10.0)]
-    rejected = info["carry_search"]["starts_rejected"]
-    assert [entry["label"] for entry in rejected] == ["a2"] and "no drive path" in rejected[0]["reason"]
+    assert carry.searched == [("a", 3.0), ("b", 3.0), ("a", 10.0), ("b", 10.0)]
+    refused = [entry for entry in info["carry_search"]["classes"]["horizontal/vertical/back"]["drive_in"]
+               if not entry["passed"]]
+    assert [entry["label"] for entry in refused] == ["a2"] and "no drive path" in refused[0]["reason"]
 
 
 def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_before_a_search(monkeypatch):

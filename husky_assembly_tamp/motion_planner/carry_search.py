@@ -4,7 +4,7 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
 
 1. The classes of loading poses are tried in a wanted order (``CLASS_ORDER``).
 2. The drive in comes first: no loading pose is searched from before ``start_accept`` took it (can the base drive
-   in with the arms like this?). The best few poses of every class are asked before any search; a class asks on,
+   in with the arms like this?), each arm posture of a pose asked on its own. The best few poses of every class are asked before any search; a class asks on,
    in rank order, while it has none that drives in (up to ``DRIVE_GIVE_UP`` poses) and before each further round
    of searches (``DRIVE_CHECKS``).
    A refusal for lack of time is kept apart from a proven one and asked again with more time before a class is
@@ -771,7 +771,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         close = sum(near.values())
         starts = [start for start in starts if start["room_m"] >= ROOM_M]
         pairs = pair_up(starts, goals, model.limits)
-        by_pose: Dict[int, List[Dict[str, Any]]] = {}
+        by_pose: Dict[Tuple[int, Tuple[int, ...]], List[Dict[str, Any]]] = {}
         closer: Dict[str, int] = {}
         for start in starts if margins else ():
             start["near"] = rules.distances(start["conf"])
@@ -796,7 +796,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             pair["reach"] = round(float(pair["start"]["midpoint"][0]), 2)
             # More room first, in whole centimetres, up to enough.
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)
-            by_pose.setdefault(pair["start"]["pose"], []).append(pair)
+            # ! One group per arm posture, not per bar pose: the drive in answers for the posture it is asked
+            # ! about, and a pose's other postures (the same bar pose on other IK solutions) sweep other room.
+            by_pose.setdefault((pair["start"]["pose"], Verdicts._key(pair["start"]["conf"])), []).append(pair)
         cls["every"] += pairs
         cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=waits)
         for key, more in (("poses", len(poses)), ("start_postures", free), ("room_refused", close),
@@ -808,7 +810,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             f"posture's IK solutions{'' if starts or close else f' ({free} free on others)'}"
             + (f", {close} of them with less than {100 * ROOM_M:.0f} cm room at the goal (nearest: {nearest})"
                if close else "")
-            + f", {len(pairs)} pair(s), from {len(by_pose)} pose(s)")
+            + f", {len(pairs)} pair(s), from {len(by_pose)} posture(s)")
         swinging = sum(1 for pair in pairs if pair["swings"])
         if swinging:
             log(f"[carry] {name}, {tier}: {swinging} of {len(pairs)} pair(s) turn a shoulder pan by more than "
@@ -1053,10 +1055,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 tried["goals_rejected"].append({**what, "reason": found.get("refused")})
                 log(f"[carry] end posture of a path from {start['label']} refused: {found.get('refused')}")
             elif marks.get("refused") == "start":
-                # This arm posture cannot drive in where the one asked about first could: the pose goes.
+                # The path starts on a posture that cannot drive in: its pairs go, the pose's other postures stay.
                 for other in cls["pairs"]:
-                    same = (other["start"]["tier"], other["start"]["pose"]) == (start["tier"], start["pose"])
-                    other["dropped"] = other.get("dropped") or same
+                    other["dropped"] = other.get("dropped") or other["start"] is start
                 tried["starts_rejected"].append({**what, "reason": found.get("refused")})
                 log(f"[carry] loading posture {start['label']} refused: {str(found.get('refused'))[:160]}")
             elif "found" in marks:

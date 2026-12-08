@@ -122,3 +122,32 @@ def test_a_paths_least_distances_are_measured_between_its_rows_and_told_by_class
     # The closest the two wrists come is between the two rows.
     assert least["self"]["pair"] == sorted((WRIST_L, WRIST_R)) and least["self"]["row"] == 0
     assert set(least) <= set(plan_margins.PAIR_CLASSES)
+
+
+def _script():
+    import importlib.util
+    import os
+
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "plan_process_carry.py")
+    spec = importlib.util.spec_from_file_location("plan_process_carry", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_script_plans_with_margins_by_default_from_a_starts_file_and_at_contact_when_told(monkeypatch, tmp_path,
+                                                                                               capsys):
+    script = _script()
+    (tmp_path / "process.json").write_text("{}")
+    asked = []
+    monkeypatch.setattr(script, "require_core", lambda: None)
+    monkeypatch.setattr(script, "plan_carry", lambda args: asked.append(args.margins) or 0)
+    base = [str(tmp_path), "--bar", "B1", "--save-dir", str(tmp_path)]
+    starts = ["--starts-file", "starts.json"]
+    assert script.main(base + starts) == 0 and script.main(base + starts + ["--no-margins"]) == 0
+    assert script.main(base + starts + ["--margins"]) == 0
+    # The BiRRT with a start it derives, and the roadmap, plan at contact only; asked for margins, they refuse.
+    assert script.main(base) == 0 and script.main(base + ["--cdfm-backend", "prm"]) == 0
+    assert asked == [True, False, True, False, False]
+    assert script.main(base + ["--margins"]) == 1 and script.main(base + ["--cdfm-backend", "prm", "--margins"]) == 1
+    assert "--margins is for the BiRRT with --starts-file" in capsys.readouterr().out

@@ -656,6 +656,10 @@ def test_a_plans_carry_is_kept_beside_its_roadmap(tmp_path):
     assert carry["station"] == pytest.approx([3.0, 0.5, 270.0]) and carry["path"][-1] == [0.5] * 12
     assert carry["base"][:2] == [1.0, 2.0] and carry["insert_joints"] == {"j0": 0.6}
     assert carry_from_plan(record, None, "demo")["station"] is None
+    # What the path keeps is the BiRRT's, planned with margins; a plan at contact only has none.
+    keeps = {"plan_mm": 10.0, "clamps": [], "least_mm": {"self": {"mm": 12.0}}}
+    assert carry["keeps"] is None
+    assert carry_from_plan(record, {"carry_search": {"start": {}, "keeps": keeps}}, "demo")["keeps"] == keeps
     file = write_carry(str(tmp_path), carry)
     assert file == carry_path(str(tmp_path)) and read_carry(file)["path"] == carry["path"]
     write_json_atomic(file, {"format": "other"})

@@ -40,7 +40,10 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
         "back"; None when not known), ``station`` ([x, y, yaw in degrees], or None when the drive in was not
         checked), ``drive_path`` ([[x, y, yaw in radians], ...]), ``followed`` (whether the drive in was checked
         as the base's follower, simulated, drives it; None when not known), ``insert_joints``, ``retreat_joints``,
-        ``solved_against``, ``tamp`` (its commit) and ``saved_at``.
+        ``keeps`` (what the path keeps from the pairs of parts, from the BiRRT planned with margins: ``plan_mm``,
+        ``floor_mm``, ``own_arm_mm``, ``clamps`` (the pairs closer at an end, and what they keep) and ``least_mm``
+        (per class of pairs the least distance along the path, ``carry_search.plan_carry``); None when planned
+        at contact only), ``solved_against``, ``tamp`` (its commit) and ``saved_at``.
 
     Raises:
         ValueError: when the record does not hold exactly one solved movement.
@@ -66,6 +69,7 @@ def carry_from_plan(record: Dict[str, Any], plan_info: Optional[Dict[str, Any]],
                                                  math.degrees(float(station[2])) % 360.0],
         "drive_path": drive.get("points"), "followed": drive.get("followed"),
         "insert_joints": follow.get("insert_joints"), "retreat_joints": follow.get("retreat_joints"),
+        "keeps": (info.get("carry_search") or {}).get("keeps"),
         "solved_against": record.get("solved_against"),
         "tamp": repo_state(os.path.dirname(os.path.abspath(__file__))),
         "saved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

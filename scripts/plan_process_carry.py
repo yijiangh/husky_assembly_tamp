@@ -10,7 +10,8 @@ for the bar (``--cdfm-backend prm``) or with the task-space BiRRT
 (``--cdfm-backend birrt``). With ``--starts-file`` the BiRRT starts from a loading posture too
 (``motion_planner/carry_search.py``): it picks one among the file's loading poses at any roll, then a grid of them,
 class by class (``--class-order``), with the drive in (``--station``) checked first and the insert and retreat
-checked as the roadmap backend does; ``--max-time`` is the time for its searches.
+checked as the roadmap backend does; ``--max-time`` is the time for its searches. It then plans with the monitor's
+arm plan margins (``motion_planner/plan_margins.py``; ``--no-margins`` for contact only) and says what the path keeps.
 
 Run from the repository root::
 
@@ -540,7 +541,8 @@ def plan_carry(args) -> int:
     if prm_options:
         print(f"[plan] roadmap backend: {prm_options['roadmap_dir']} ({args.prm_workers} worker(s))")
     print(f"[plan] resolutions: M1 pos {args.cdfm_position_res} m / rot {args.cdfm_rotation_res} rad | "
-          f"home anchor {args.cdfm_home_anchor} | goal {args.goal}")
+          f"home anchor {args.cdfm_home_anchor} | goal {args.goal} | "
+          f"{'with the arm plan margins' if args.margins else 'contact only (no margins)'}")
 
     save_dir = args.save_dir
     os.makedirs(save_dir, exist_ok=True)
@@ -598,7 +600,7 @@ def plan_carry(args) -> int:
                 class_order=class_order_for(args), grid_step_m=args.prm_walk_grid_step,
                 position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
                 round_corners=round_options(args), dense_check_step_deg=args.dense_check_step_deg,
-                processes=args.processes)
+                processes=args.processes, margins=args.margins)
         else:
             confs, info = plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed,
                                                  prm_options, follow, drive)
@@ -729,6 +731,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--dense-check-step-deg", type=float, default=0.1,
                         help="with --starts-file: check the finished path between its rows at this joint step, as "
                              "the roadmap backend does (0: off)")
+    parser.add_argument("--margins", action=argparse.BooleanOptionalAction, default=None,
+                        help="with --starts-file: plan with the monitor's arm plan margins "
+                             "(motion_planner/plan_margins.py: 1 cm from everything, 5 cm from the floor, a tool "
+                             "0.5 mm from its own arm, less for a pair closer at the start or the goal), and prefer "
+                             "loading and goal postures that keep them. On by default with --starts-file; "
+                             "--no-margins plans at contact only. The roadmap and the BiRRT without --starts-file "
+                             "plan at contact only")
     parser.add_argument("--carry-dir", default="",
                         help="where --save-carry puts carry.json (default: the roadmap's folder)")
     parser.add_argument("--max-iterations", type=int, default=DEFAULT_MAX_ITERATIONS, help="BiRRT iteration cap")
@@ -809,6 +818,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.starts_file and (by_roadmap or args.start_from or args.goal != "frames"):
         print("[X] --starts-file is for the BiRRT with --goal frames and without --start-from.")
         return 1
+    if args.margins and not args.starts_file:
+        print("[X] --margins is for the BiRRT with --starts-file: the roadmap, and the BiRRT with a start it derives "
+              "or is given, plan at contact only.")
+        return 1
+    if args.margins is None:
+        args.margins = bool(args.starts_file)
     if args.gui and args.processes > 1:
         print("[X] --gui shows one process's scene: use it with --processes 1.")
         return 1

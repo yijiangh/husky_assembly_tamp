@@ -2,7 +2,8 @@
 
 A carry planned to the goal flange poses may end in another arm posture than the authored one (another IK branch,
 or a joint a whole turn away). The insert and the retreat after it then need joints of their own: `FollowOn` plans
-both as straight moves from that posture, in their own scenes, and keeps the joints they end in.
+both as straight moves from that posture, in their own scenes, and keeps the joints they end in. Both must also
+keep the robot's own parts `OWN_PARTS_ROOM` apart: live the base stands a little off, and the arms bend to make up.
 """
 from __future__ import annotations
 
@@ -22,6 +23,13 @@ from husky_assembly_tamp.benchmark.process_export import (
     require_core,
 )
 from husky_assembly_tamp.motion_planner import api
+from husky_assembly_tamp.motion_planner.holding_prm.sampling import _PlacedWorld
+from husky_assembly_tamp.motion_planner.plan_margins import PLAN_MARGIN, ArmPlanMargins, least_distances
+
+#: How far the robot's own links and tools keep from each other along the insert and the retreat, metres: the arm
+#: plan margin. An insert that passes with less fails once the base stands off its planned pose: B39's lost 3.3 mm
+#: between an upper arm and the bulkhead per 0.5 deg of base yaw, so this is room for about 1.5 deg.
+OWN_PARTS_ROOM = PLAN_MARGIN
 
 
 class FollowOn:
@@ -96,8 +104,27 @@ class FollowOn:
         cause = report.get("reason", "no path") + (f" ({', '.join(rejected)})" if rejected else "")
         return f"{cause} at waypoint {report.get('waypoint')} of {report.get('n_waypoints')}"
 
+    def _too_close(self, planner, state, trajectory) -> str:
+        """Where the robot's own parts come closer than `OWN_PARTS_ROOM` along a planned straight move, in words;
+        "" when they keep it. A tool against its own arm is not asked about: it sits closer in most postures.
+
+        Args:
+            planner: The lent planner the move was planned with.
+            state: The state the move starts in.
+            trajectory: The planned move.
+        """
+        rows = [[float(v) for v in point.joint_values] for point in trajectory.points]
+        # The planner leaves its world anywhere: place it at the start again before measuring.
+        planner.set_robot_cell_state(state)
+        rules = ArmPlanMargins(_PlacedWorld(planner, state), self.names)
+        closest = least_distances(rules, rows, reach=OWN_PARTS_ROOM).get("self")
+        if closest is None:
+            return ""
+        return (f"the robot's own parts keep only {closest['mm']:.1f} mm of {1e3 * OWN_PARTS_ROOM:g} mm "
+                f"({' - '.join(closest['pair'])}, after waypoint {closest['row']} of {len(rows)})")
+
     def __call__(self, conf12: Sequence[float]) -> str:
-        """Whether the insert and the retreat can be planned from these joints.
+        """Whether the insert and the retreat can be planned from these joints, the robot's own parts kept apart.
 
         Args:
             conf12: The carry's end posture, twelve joints.
@@ -122,16 +149,18 @@ class FollowOn:
             inserted = api.plan_constrained_dual_arm_linear(
                 planner, state, active_bar_id=self.action.bar, goal_ee_frames=self._goal(self.insert),
                 skip_env_collisions=False, report=report)
-        if inserted is None:
-            return f"insert: {self._why(report)}"
+            close = "" if inserted is None else self._too_close(planner, state, inserted)
+        if inserted is None or close:
+            return f"insert: {close or self._why(report)}"
         insert_end = [float(v) for v in inserted.points[-1].joint_values]
         report = {}
         state = self._state(self.retreat, insert_end, held=False)
         with self.mirror.lend() as planner:
             retreated = api.plan_dual_arm_linear_independent(
                 planner, state, goal_ee_frames=self._goal(self.retreat), skip_env_collisions=False, report=report)
-        if retreated is None:
-            return f"retreat: {self._why(report)}"
+            close = "" if retreated is None else self._too_close(planner, state, retreated)
+        if retreated is None or close:
+            return f"retreat: {close or self._why(report)}"
         self.keyframes.append({"end": conf12.tolist(), "insert": insert_end,
                                "retreat": [float(v) for v in retreated.points[-1].joint_values]})
         return ""

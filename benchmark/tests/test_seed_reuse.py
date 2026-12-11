@@ -81,35 +81,83 @@ def test_a_carry_free_where_the_robot_stands_is_used_again_ending_on_the_goal(ca
     assert report["rows_colliding"] == report["moves_colliding"] == report["rows_unsolved"] == 0
 
 
+def _bridge(asked: list):
+    """A stand-in for the repair's search: joins its two trees, and notes what it was asked."""
+    def bridge(ik_context, collision_fn, start_poses, start_confs, goal_poses, goal_confs, guide_poses, weights, **kw):
+        asked.append(dict(start=start_confs, goal=goal_confs, guide=len(guide_poses), weights=list(weights), kw=kw))
+        confs = list(start_confs) + list(goal_confs)[::-1]
+        return list(start_poses) + list(goal_poses)[::-1], confs, {"success": True, "iterations": 1}
+    return bridge
+
+
 def test_rows_that_collide_here_are_cut_out_and_only_the_cut_is_searched(carry, monkeypatch):
     """Two colliding rows in the middle: the free rows before and after are the repair's two trees."""
     _planned, rows, _shift, _live = carry
     _poses, free, _report = _ask(carry, lambda conf: False)
     middle = len(rows) // 2
     bad = [free[middle], free[middle + 1]]
-    asked = {}
-
-    def bridge(ik_context, collision_fn, start_poses, start_confs, goal_poses, goal_confs, guide_poses, weights, **kw):
-        asked.update(start=start_confs, goal=goal_confs, weights=list(weights), kw=kw)
-        confs = list(start_confs) + list(goal_confs)[::-1]
-        return list(start_poses) + list(goal_poses)[::-1], confs, {"success": True, "iterations": 1}
-
-    monkeypatch.setattr(seed_reuse, "plan_seeded_birrt", bridge)
+    asked = []
+    monkeypatch.setattr(seed_reuse, "plan_seeded_birrt", _bridge(asked))
     _poses, confs, report = _ask(carry, lambda conf: any(np.allclose(conf, row) for row in bad))
-    first, last = report["cut"]
+    (first, last), = report["cuts"]
     assert report["outcome"] == "repaired" and report["rows_colliding"] == 2
     assert first == middle - 1 - CUT_MARGIN_ROWS and last == middle + 1 + 1 + CUT_MARGIN_ROWS
-    assert len(asked["start"]) == first + 1 and np.array_equal(asked["start"][0], rows[0])
-    assert np.array_equal(asked["goal"][0], free[-1]) and len(asked["goal"]) == len(rows) - last
-    assert asked["weights"][middle] > asked["weights"][0] and asked["kw"]["max_time"] == 60.0
+    (one,) = asked
+    assert len(one["start"]) == first + 1 and np.array_equal(one["start"][0], rows[0])
+    assert np.array_equal(one["goal"][0], free[-1]) and len(one["goal"]) == len(rows) - last
+    assert one["weights"][middle] > one["weights"][0] and one["kw"]["max_time"] == pytest.approx(60.0, abs=0.5)
     assert np.array_equal(confs[0], rows[0]) and np.array_equal(confs[-1], free[-1])
+    # The stand-in joins the trees: the rows inside the cut are gone, every kept row comes back once.
+    assert len(confs) == len(rows) - (last - first - 1)
 
+    # Every row but the ends failing is one cut over the whole carry: still searched, not given up unasked.
+    asked.clear()
     most = _ask(carry, lambda conf: not (np.allclose(conf, free[0]) or np.allclose(conf, free[-1])))
-    assert most[0] is None and "most of the carry" in most[2]["why"] and asked["goal"] is not None
+    assert most[2]["outcome"] == "repaired" and most[2]["cuts"] == [[0, len(rows) - 1]] and len(asked) == 1
 
     monkeypatch.setattr(seed_reuse, "plan_seeded_birrt", lambda *args, **kw: (None, None, {"success": False}))
     nothing, _confs, report = _ask(carry, lambda conf: any(np.allclose(conf, row) for row in bad))
-    assert nothing is None and report["outcome"] == "none" and "repair" in report["why"]
+    assert nothing is None and report["outcome"] == "none"
+    assert report["why"].startswith(f"the repair found no way across rows {first} to {last} of {len(rows)}")
+
+
+def test_stretches_that_fail_far_apart_are_bridged_each_on_its_own(carry, monkeypatch):
+    """B56 on 11 Dec: 22 of 844 rows failed 3 mm off the planned base, in two stretches 450 rows apart; one cut from
+    the first to the last was most of the carry and the carry was given up. The rows between are kept."""
+    _planned, rows, _shift, _live = carry
+    _poses, free, _report = _ask(carry, lambda conf: False)
+    wider = 1
+    monkeypatch.setattr(seed_reuse, "CUT_MARGIN_ROWS", wider)  # the synthetic carry is short
+    count, early, late = len(rows), 2 + wider, len(rows) - 4 - wider
+    assert late - early > 2 * wider + 2, "the two stretches' cuts do not touch"
+    bad = [free[early], free[late]]
+    asked = []
+    monkeypatch.setattr(seed_reuse, "plan_seeded_birrt", _bridge(asked))
+    _poses, confs, report = _ask(carry, lambda conf: any(np.allclose(conf, row) for row in bad))
+    assert report["outcome"] == "repaired"
+    assert report["cuts"] == [[early - 1 - wider, early + 1 + wider],
+                              [late - 1 - wider, late + 1 + wider]]
+    (first_a, last_a), (first_b, last_b) = report["cuts"]
+    shared = (last_a + first_b) // 2
+    one, two = asked
+    # The free rows between the cuts are shared at their middle: one's goal tree, the other's start tree.
+    assert np.array_equal(one["start"][0], rows[0]) and len(one["start"]) == first_a + 1
+    assert np.array_equal(one["goal"][0], free[shared]) and len(one["goal"]) == shared - last_a + 1
+    assert np.array_equal(two["start"][0], free[shared]) and len(two["start"]) == first_b - shared + 1
+    assert np.array_equal(two["goal"][0], free[-1]) and len(two["goal"]) == count - last_b
+    assert one["guide"] == shared + 1 and two["guide"] == count - shared
+    # The repair's time is shared: the first cut gets half, the second what is left.
+    assert one["kw"]["max_time"] == pytest.approx(30.0, abs=0.5) and two["kw"]["max_time"] == pytest.approx(60.0, abs=0.5)
+    assert len(confs) == count - 2 * (2 * wider + 1) and np.array_equal(confs[0], rows[0])
+    assert np.array_equal(confs[-1], free[-1])
+    assert [entry["cut"] for entry in report["repair"]] == report["cuts"]
+
+    # Stretches whose cuts touch are one cut.
+    asked.clear()
+    near = [free[early], free[early + wider]]
+    report = _ask(carry, lambda conf: any(np.allclose(conf, row) for row in near))[2]
+    assert report["cuts"] == [[early - 1 - wider, early + wider + 1 + wider]]
+    assert len(asked) == 1
 
 
 def test_a_carry_for_another_posture_is_not_used(carry):

@@ -10,9 +10,10 @@ path past the structure, and solves the joints again:
    structure. From the first row (the arms are there) the bar's offset from that path shrinks with its travel, to
    nothing at ``SETTLE_FRACTION``; each row's joints are solved from the planned row's, so the arms keep their posture.
 2. **Check.** Every row, and the straight joint moves between two rows, with the search's collision check.
-3. **Repair.** Rows that could not be solved, jumped, or collide are cut out, with the rows between the first and the
-   last of them: the free rows before become the start tree and the free rows after the goal tree of a task-space
-   BiRRT that samples around the planned path (``seeded.plan_seeded_birrt``). It only has to bridge the cut.
+3. **Repair.** The carry is kept wherever it holds. Each stretch of moves that fail is cut out, a few rows wider on
+   both sides, and bridged on its own: the free rows before it are the start tree and the free rows after it the goal
+   tree of a task-space BiRRT that samples around the planned path (``seeded.plan_seeded_birrt``). Stretches whose
+   cuts touch are one cut. The carry is given up only when a bridge finds no way in its time.
 
 No path here is not a failure of the plan: the caller searches as before (``api.plan_constrained_dual_arm``).
 
@@ -60,9 +61,8 @@ BETWEEN_STEP_RAD = float(np.radians(0.5))
 CUT_MARGIN_ROWS = 3
 # * How much more often the repair samples around the cut than around the rest of the path.
 CUT_WEIGHT = 4.0
-# * A cut of more than this share of the rows is no bridge: the carry does not fit here, the caller searches.
-MOST_CUT_SHARE = 0.5
-# * The repair's share of the plan's time, and its most, seconds: the plain search must keep time if it fails.
+# * The repair's share of the plan's time, and its most, seconds, for all its cuts together: the plain search must
+# * keep time if it fails.
 REPAIR_TIME_SHARE = 0.5
 REPAIR_MAX_S = 60.0
 
@@ -135,6 +135,21 @@ def _between_free(before: np.ndarray, after: np.ndarray, collides: Callable[[Seq
     return not any(collides(before + (after - before) * step / pieces) for step in range(1, pieces))
 
 
+def _cuts(bad_move: Sequence[bool], count: int) -> List[Tuple[int, int]]:
+    """The rows to cut out, as (first, last) kept rows around each stretch of bad moves, CUT_MARGIN_ROWS wider on both
+    sides; cuts that touch or overlap are one. Move ``index`` runs from row ``index`` to row ``index + 1``."""
+    cuts: List[Tuple[int, int]] = []
+    for index, bad in enumerate(bad_move):
+        if not bad:
+            continue
+        first, last = max(0, index - CUT_MARGIN_ROWS), min(count - 1, index + 1 + CUT_MARGIN_ROWS)
+        if cuts and first <= cuts[-1][1]:
+            cuts[-1] = (cuts[-1][0], last)
+        else:
+            cuts.append((first, last))
+    return cuts
+
+
 def reuse_seed(*, seed_path: Sequence[Sequence[float]], start_conf: Sequence[float], goal_conf: Sequence[float],
                world_from_bar_goal: Any, robot_puid: int, grasp_bar_from_left: Any, grasp_bar_from_right: Any,
                joint_names_12: Sequence[str], ik_context: Dict[str, Any],
@@ -165,8 +180,8 @@ def reuse_seed(*, seed_path: Sequence[Sequence[float]], start_conf: Sequence[flo
 
     Returns:
         Tuple: the bar poses and the joints of the path, start to goal (both None when the carry gives none), and
-        the report: ``outcome`` ("reused", "repaired" or "none"), ``why`` for "none", the row counts, the cut and
-        the seconds of each step.
+        the report: ``outcome`` ("reused", "repaired" or "none"), ``why`` for "none", the row counts, the ``cuts``
+        (first and last kept row around each), per cut its bridge (``repair``) and the seconds of each step.
     """
     report: Dict[str, Any] = {"outcome": "none", "rows": len(seed_path)}
     start, goal = np.asarray(start_conf, dtype=float), np.asarray(goal_conf, dtype=float)
@@ -210,27 +225,34 @@ def reuse_seed(*, seed_path: Sequence[Sequence[float]], start_conf: Sequence[flo
     if not any(bad_move):
         return poses, [np.asarray(row, dtype=float) for row in solved], {**report, "outcome": "reused"}
 
-    # * 3. The cut: from a little before the first bad move to a little after the last. The free rows before it are
-    # * the start tree, those after it the goal tree, root first.
-    first_bad, last_bad = bad_move.index(True), count - 2 - bad_move[::-1].index(True)
-    first = max(0, first_bad - CUT_MARGIN_ROWS)
-    last = min(count - 1, last_bad + 1 + CUT_MARGIN_ROWS)
-    report["cut"] = [first, last]
-    if last_bad - first_bad + 1 > MOST_CUT_SHARE * (count - 1):
-        return None, None, {**report, "why": f"rows {first} to {last} of {count} fail here: most of the carry"}
-    start_rows, goal_rows = list(range(0, first + 1)), list(range(count - 1, last - 1, -1))
-    weights = [CUT_WEIGHT if first <= index <= last else 1.0 for index in range(count)]
+    # * 3. The cuts: each stretch of bad moves, a little wider on both sides; cuts that touch are one.
+    cuts = _cuts(bad_move, count)
+    report["cuts"] = [list(cut) for cut in cuts]
+    # * The free rows between two cuts are shared at their middle: the goal tree of one, the start tree of the next.
+    ends = [0] + [(cuts[index][1] + cuts[index + 1][0]) // 2 for index in range(len(cuts) - 1)] + [count - 1]
+    budget = min(REPAIR_MAX_S, REPAIR_TIME_SHARE * float(max_time))
     began = perf_counter()
-    path_poses, path_confs, info = plan_seeded_birrt(
-        ik_context, collision_fn,
-        [poses[index] for index in start_rows], [solved[index] for index in start_rows],
-        [poses[index] for index in goal_rows], [solved[index] for index in goal_rows],
-        poses, weights, position_res=position_res, rotation_res=rotation_res,
-        joint_continuity_threshold_rad=joint_continuity_threshold_rad,
-        max_time=min(REPAIR_MAX_S, REPAIR_TIME_SHARE * float(max_time)), random_seed=random_seed)
-    report.update(repair_s=round(perf_counter() - began, 3),
-                  repair={key: info.get(key) for key in ("success", "iterations", "n_ik_solves", "tree_sizes",
-                                                         "extend_stop_reasons")})
-    if path_confs is None:
-        return None, None, {**report, "why": "the repair found no way across the cut in its time"}
-    return list(path_poses), [np.asarray(conf, dtype=float) for conf in path_confs], {**report, "outcome": "repaired"}
+    path_poses: List[Pose] = [poses[0]]
+    path_confs: List[np.ndarray] = [np.asarray(solved[0], dtype=float)]
+    report["repair"] = []
+    for index, (first, last) in enumerate(cuts):
+        low, high = ends[index], ends[index + 1]
+        start_rows, goal_rows = list(range(low, first + 1)), list(range(high, last - 1, -1))
+        weights = [CUT_WEIGHT if first <= row <= last else 1.0 for row in range(low, high + 1)]
+        # * What is left of the repair's time, shared evenly by the cuts still to bridge.
+        left = max(0.0, budget - (perf_counter() - began)) / (len(cuts) - index)
+        bridge_poses, bridge_confs, info = plan_seeded_birrt(
+            ik_context, collision_fn,
+            [poses[row] for row in start_rows], [solved[row] for row in start_rows],
+            [poses[row] for row in goal_rows], [solved[row] for row in goal_rows],
+            poses[low:high + 1], weights, position_res=position_res, rotation_res=rotation_res,
+            joint_continuity_threshold_rad=joint_continuity_threshold_rad, max_time=left, random_seed=random_seed)
+        report["repair"].append({"cut": [first, last], **{key: info.get(key) for key in (
+            "success", "iterations", "n_ik_solves", "tree_sizes", "extend_stop_reasons")}})
+        report["repair_s"] = round(perf_counter() - began, 3)
+        if bridge_confs is None:
+            return None, None, {**report, "why": f"the repair found no way across rows {first} to {last} of {count} "
+                                                 f"in {left:.0f} s ({len(cuts)} cut(s))"}
+        path_poses += list(bridge_poses)[1:]
+        path_confs += [np.asarray(conf, dtype=float) for conf in list(bridge_confs)[1:]]
+    return path_poses, path_confs, {**report, "outcome": "repaired"}

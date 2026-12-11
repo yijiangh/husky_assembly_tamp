@@ -252,6 +252,11 @@ class Carry:
         self.seeds_file = None
         self.room = {}  # label -> its room at the goal, metres; ``ROOM_ENOUGH_M`` when not given
         self.near, self.margins = {}, []
+        # Per search, the goal posture it went to; only_goal: the one goal posture searches connect to (None: any).
+        self.goals_searched, self.only_goal = [], None
+        # Index of a goal posture -> the room the follow-on check found for its insert and retreat (``room_at``),
+        # metres; None: a check that tells no room.
+        self.goal_rooms = None
         self.now = 0.0
         monkeypatch.setattr(carry_search, "_PlacedWorld", self.world)
         monkeypatch.setattr(carry_search, "least_distances", lambda rules, path, step: {
@@ -328,6 +333,10 @@ class Carry:
                                  for goal in self.goals]))
         self.trees.append(options["goal_tree"])
         self.margins.append(options.get("search_margins"))
+        self.goals_searched.append(posture)
+        if self.only_goal not in (None, posture):
+            self.now += max_time
+            return None, {"failure_reason": "max_time", "profile": {"tree_b": {}, "local_growth": None}}
         if posture in self.stuck:
             self.now += max_time
             searches = 1 + (options["goal_tree"] or {"searches": 0})["searches"]
@@ -364,6 +373,18 @@ class Carry:
         self.now += 2.0
         return "insert: no path" if posture in self.refuse_goal else ""
 
+    def follow_on(self):
+        """``goal_accept``, with ``room_at`` when ``goal_rooms`` is set."""
+        if self.goal_rooms is None:
+            return self.goal_accept
+
+        def check(conf) -> str:
+            return self.goal_accept(conf)
+
+        check.room_at = lambda conf: self.goal_rooms.get(int(np.argmin(
+            [np.abs((np.asarray(conf) - goal + np.pi) % TURN - np.pi).max() for goal in self.goals])))
+        return check
+
     def __call__(self, conf) -> str:
         """The drive in (``start_accept``)."""
         label = self.label_of(conf)
@@ -392,7 +413,7 @@ class Carry:
         return carry_search.plan_carry(
             self.planner, "state", active_bar_id="bar", goal_ee_frames={}, home_conf=np.zeros(12),
             loading_poses=[{"carry": carry, "tier": "listed"} for carry in CLASSES + ("horizontal",)],
-            goal_accept=self.goal_accept, start_accept=self, **options)
+            goal_accept=self.follow_on(), start_accept=self, **options)
 
 
 def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_taken_is_the_carry(monkeypatch):
@@ -492,8 +513,7 @@ def test_pairs_searched_side_by_side_count_in_rank_order_as_if_searched_in_turn(
 
 
 def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_in_turn(monkeypatch, tmp_path):
-    # Three postures of loading pose 1: "y"'s path is found and "y" cannot drive in, which drops "z"; side by side,
-    # "z" was searched already, as if not searched.
+    # Three postures of loading pose 1: "y" cannot drive in and is not searched, the others are.
     listed = [start("x", pose=1), start("y", pose=1), start("z", pose=1), start("w", pose=2)]
 
     def seeds(processes: int) -> dict:
@@ -509,9 +529,9 @@ def test_a_search_gets_the_same_seed_whether_pairs_are_searched_side_by_side_or_
         return out
 
     in_turn, side_by_side = seeds(1), seeds(3)
-    assert sorted(in_turn) == ["w", "x", "y"] and sorted(side_by_side) == ["w", "x", "y", "z"]
+    assert sorted(in_turn) == sorted(side_by_side) == ["w", "x", "z"]
     assert all(side_by_side[label] == got for label, got in in_turn.items())
-    assert len({got[0] for got in side_by_side.values()}) == 4
+    assert len({got[0] for got in side_by_side.values()}) == 3
 
 
 def test_searches_side_by_side_to_a_stuck_goal_posture_get_its_goal_tree_as_when_searched_in_turn(monkeypatch,
@@ -569,9 +589,8 @@ def test_a_search_made_again_leaves_nothing_of_its_first_making(monkeypatch, ref
 
 
 @pytest.mark.parametrize("connects", [{"b2": 3.0, "c": 3.0}, {"b2": 3.0}])
-def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refused(monkeypatch, connects):
-    # "b2", a second posture of pose 1, gets its path in a child and is taken there; asked here again, the drive in
-    # refuses it: the pose goes as when searched here, and the search goes on.
+def test_a_posture_the_drive_in_refuses_here_is_not_searched_in_another_process(monkeypatch, connects):
+    # "b2", a second posture of pose 1, would get its path in a child; the drive in refuses it here, before any search.
     carry = Carry(monkeypatch, {"listed": [start("a"), start("b", pose=1), start("b2", pose=1), start("c", pose=2)]})
     carry.connects = dict(connects)
     here, asked = os.getpid(), carry.__call__
@@ -579,11 +598,12 @@ def test_a_carry_found_in_another_process_whose_drive_in_is_refused_here_is_refu
         "no path found in 8 s" if os.getpid() == here and self.label_of(conf) == "b2" else asked(conf)))
     confs, info = carry.plan(processes=3, random_seed=5)
     record = info["carry_search"]
-    assert [entry["label"] for entry in record["starts_rejected"]] == ["b2"]
+    asked = record["classes"]["horizontal/vertical/back"]["drive_in"]
+    assert [entry["label"] for entry in asked if not entry["passed"]] == ["b2"] and not record["starts_rejected"]
     if "c" in connects:
         assert confs is not None and record["start"]["label"] == "c"
     else:
-        assert confs is None and info["failure_reason"] == "carry_starts_refused"
+        assert confs is None and record["routes_found"] == 0
 
 
 def test_the_drive_ins_searches_of_the_poses_asked_next_run_ahead_in_other_processes(monkeypatch):
@@ -790,6 +810,38 @@ def test_more_room_at_the_goal_is_asked_about_and_searched_first(monkeypatch):
         assert carry.asked[:2] == [("start", "near"), ("start", "far")]
 
 
+def test_a_pair_that_swings_a_shoulder_pan_is_asked_about_and_searched_after_the_others(monkeypatch):
+    """B52 on 8 Dec: its carry turned the left shoulder pan by 202 deg, the arms swinging past each other."""
+    swung = POSTURE.copy()
+    swung[0] -= np.radians(140.0)  # the left pan; the same IK solutions, and within the pan's limits
+    lines = []
+    carry = Carry(monkeypatch, {"listed": [start("swings", conf=swung), start("far", pose=1, conf=POSTURE - 0.2)]})
+    # With more room at the goal "swings" would go first (as in the test above).
+    carry.room = {"swings": 0.08, "far": 0.06}
+    carry.connects = {"swings": 3.0}
+    confs, info = carry.plan(log=lines.append)
+    assert carry.asked[:2] == [("start", "far"), ("start", "swings")]
+    assert carry.searched == [("far", 3.0), ("swings", 3.0)]
+    # It comes last, but is not refused: it gives the carry when the others give none, and the record says its turn.
+    assert confs is not None and info["carry_search"]["start"]["label"] == "swings"
+    assert info["carry_search"]["start"]["pan_travel_deg"] == pytest.approx(140.0 + np.degrees(0.1))
+    assert "1 of 2 pair(s) turn a shoulder pan by more than 135 deg, they come last" in "\n".join(lines)
+    # Up to the limit a pan's turn does not rank: 120 deg goes first for its room.
+    swung[0] = POSTURE[0] - np.radians(120.0)
+    carry = Carry(monkeypatch, {"listed": [start("turns", conf=swung), start("far", pose=1, conf=POSTURE - 0.2)]})
+    carry.room = {"turns": 0.08, "far": 0.06}
+    carry.plan()
+    assert carry.asked[:2] == [("start", "turns"), ("start", "far")]
+
+
+def test_a_pairs_pan_travel_is_the_further_of_its_two_shoulder_pans():
+    first = POSTURE.copy()
+    first[[0, 6]] += [-0.4, 1.3]
+    first[LEFT_ELBOW] += 0.05  # another joint does not count
+    pair, = carry_search.pair_up([start("a", conf=first)], [POSTURE], arm_limits())
+    assert pair["pan_travel"] == pytest.approx(1.3) and carry_search.PAN_JOINTS == (0, 6)
+
+
 def test_the_drive_in_is_asked_about_a_few_poses_first_and_about_more_before_each_further_round(monkeypatch):
     many = [start(f"v{n}", pose=n, conf=POSTURE + 0.09 - 0.01 * n, carry="vertical") for n in range(6)]
     carry = Carry(monkeypatch, {"listed": many})
@@ -845,16 +897,17 @@ def test_a_pose_refused_for_lack_of_time_is_asked_again_before_its_class_is_give
     assert confs is None and "1 of them refused for lack of time only, not proven" in info["carry_search"]["why"]
 
 
-def test_another_arm_posture_of_a_taken_pose_that_cannot_drive_in_takes_the_pose_out(monkeypatch):
-    # Two arm postures of loading pose 0: the nearest was asked about and taken, the other's path is found.
+def test_another_arm_posture_of_a_taken_pose_is_asked_about_itself_and_leaves_the_pose_in(monkeypatch):
+    # Two arm postures of loading pose 0: one drives in, the other, whose search would find a path, does not.
     nearest, twin = start("a", pose=0, conf=POSTURE + 0.05), start("a2", pose=0, conf=POSTURE + 0.02)
     carry = Carry(monkeypatch, {"listed": [nearest, twin, start("b", pose=1)]})
     carry.connects, carry.refuse_start = {"a2": 3.0, "b": 10.0}, {"a2"}
     confs, info = carry.plan()
     assert confs is not None
-    assert carry.searched == [("a", 3.0), ("a2", 3.0), ("b", 3.0), ("b", 10.0)]
-    rejected = info["carry_search"]["starts_rejected"]
-    assert [entry["label"] for entry in rejected] == ["a2"] and "no drive path" in rejected[0]["reason"]
+    assert carry.searched == [("a", 3.0), ("b", 3.0), ("a", 10.0), ("b", 10.0)]
+    refused = [entry for entry in info["carry_search"]["classes"]["horizontal/vertical/back"]["drive_in"]
+               if not entry["passed"]]
+    assert [entry["label"] for entry in refused] == ["a2"] and "no drive path" in refused[0]["reason"]
 
 
 def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_before_a_search(monkeypatch):
@@ -874,6 +927,89 @@ def test_a_refused_end_takes_its_goal_posture_out_and_the_next_is_asked_about_be
     assert info["failure_reason"] == "carry_goals_refused"
     assert ("4 pair(s) left out for a goal posture the follow-on check refused on the whole turns asked"
             in info["carry_search"]["why"])
+
+
+def authored_first(monkeypatch, only_goal=None, reference=None):
+    """A plan with a vertical and a horizontal loading posture and two goal postures, the second the authored one
+    (given a wrist's whole turn away)."""
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical"), start("h", pose=1)]})
+    carry.goals, carry.only_goal = [POSTURE + 0.1, POSTURE + 0.12], only_goal
+    carry.connects = {"h": 3.0} if only_goal is None else {"v": 10.0, "h": 3.0}
+    if reference is None:
+        reference = POSTURE + 0.12
+        reference[LEFT_WRIST_3] -= TURN
+    lines = []
+    confs, info = carry.plan(class_order=("vertical", "horizontal"), goal_reference=reference, log=lines.append)
+    return carry, confs, info["carry_search"], "\n".join(lines)
+
+
+def test_the_authored_goal_posture_is_searched_to_first_in_every_class_before_any_other(monkeypatch):
+    """B20 on 8 Dec: its carry ended 204 deg from Rhino's posture, a forearm 3 cm over the floor; Rhino's had room."""
+    carry, confs, record, said = authored_first(monkeypatch)
+    # Vertical does not connect; horizontal does, to the authored posture: no search went to the other.
+    assert confs is not None and carry.goals_searched == [1, 1, 1]
+    assert carry.searched == [("v", 3.0), ("v", 10.0), ("h", 3.0)]
+    assert record["goal"]["authored"] == 1 and record["goal"]["nearest_authored_off_deg"] == pytest.approx(0.0)
+    assert record["start"]["label"] == "h" and record["start"]["goal_authored"] and record["start"]["goal_posture"] == 1
+    assert record["picked_because"] == "horizontal is the first class with a carry to the authored goal posture"
+    assert "goal posture 1 is the authored one: pairs that end on it are searched first" in said
+    assert "vertical: no carry to the authored goal posture (1 pair(s) end on it, 13 s of searches)" in said
+
+
+def test_the_other_goal_postures_get_their_turn_when_no_class_has_a_carry_to_the_authored_one(monkeypatch):
+    carry, confs, record, _said = authored_first(monkeypatch, only_goal=0)
+    # Both classes search to the authored posture first; then vertical, the wanted class, to the other.
+    assert carry.goals_searched == [1, 1, 1, 1, 0, 0]
+    assert [label for label, _limit in carry.searched] == ["v", "v", "h", "h", "v", "v"]
+    assert confs is not None and record["start"]["label"] == "v" and not record["start"]["goal_authored"]
+    assert record["picked_because"] == "vertical is the most wanted class"
+    # The authored posture had half of each class's time: 500 of 1000 s for the first class, 250 of the rest.
+    assert carry_search.AUTHORED_SHARE == 0.5
+
+
+def test_the_other_goal_postures_are_searched_to_in_order_of_their_room_for_the_insert_and_retreat(monkeypatch):
+    """B20 on 8 Dec fell back to a goal posture whose forearm passed 3 cm over the floor on the insert."""
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    # Three goal postures, the second the authored one; no search connects to it, nor to the first.
+    carry.goals, carry.only_goal = [POSTURE + 0.1, POSTURE + 0.12, POSTURE + 0.14], 2
+    carry.connects, carry.goal_rooms = {"v": 3.0}, {0: 0.03, 2: 0.08}
+    lines = []
+    confs, info = carry.plan(class_order=("vertical",), goal_reference=POSTURE + 0.12, log=lines.append)
+    record = info["carry_search"]
+    # After the authored posture, the roomiest: posture 2, though posture 0 is nearer in joint space.
+    assert confs is not None and carry.goals_searched == [1, 1, 2]
+    assert record["start"]["goal_posture"] == 2 and record["goal"]["room_m"] == {"0": 0.03, "2": 0.08}
+    assert ("goal posture", 0) in carry.asked and ("goal posture", 2) in carry.asked
+    assert "most room for the insert and the retreat first: 2 (8 cm), 0 (3 cm)" in "".join(lines)
+
+
+def test_a_goal_posture_the_follow_on_refuses_when_asked_for_its_room_is_not_searched_to(monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("v", carry="vertical")]})
+    carry.goals, carry.only_goal, carry.refuse_goal = [POSTURE + 0.1, POSTURE + 0.12, POSTURE + 0.14], 0, {2}
+    carry.connects, carry.goal_rooms = {"v": 3.0}, {0: 0.03, 2: 0.08}
+    confs, info = carry.plan(class_order=("vertical",), goal_reference=POSTURE + 0.12)
+    assert confs is not None and carry.goals_searched == [1, 1, 0]
+    assert info["carry_search"]["goal"]["room_m"] == {"0": 0.03}
+
+
+def test_of_loading_poses_that_rank_the_same_the_one_with_the_bar_nearer_the_base_comes_first(monkeypatch):
+    """B20 on 8 Dec, carried 0.65 m ahead of the base, was on the edge of tipping forward; 0.45 m did as well."""
+    far, near = start("far"), start("near", pose=1)
+    far["midpoint"], near["midpoint"] = [0.65, 0.0, 1.0], [0.45, 0.0, 1.0]
+    carry = Carry(monkeypatch, {"listed": [far, near]})
+    carry.connects = {"far": 3.0, "near": 3.0}
+    confs, info = carry.plan()
+    # "far" is the nearer in joint space, and was first before.
+    assert confs is not None and carry.searched == [("near", 3.0)]
+    assert info["carry_search"]["start"]["forward_reach_m"] == pytest.approx(0.45)
+
+
+def test_without_the_authored_posture_among_the_free_goal_postures_none_comes_first(monkeypatch):
+    carry, confs, record, said = authored_first(monkeypatch, reference=POSTURE + 0.5)
+    assert confs is not None and record["goal"]["authored"] is None and record["goal"]["nearest_authored"] == 1
+    assert "! no free goal posture is the authored one: the nearest, 1, is" in said
+    # As without a reference: each class in turn over all its pairs, the nearer goal posture first.
+    assert carry.goals_searched[:2] == [0, 1] and not record["start"]["goal_authored"]
 
 
 def test_poses_whose_pairs_all_end_on_refused_goal_postures_are_not_asked_about_nor_searched(monkeypatch):
@@ -1070,19 +1206,19 @@ def test_with_margins_each_search_keeps_them_clamped_where_its_own_ends_are_clos
     built, own = frozenset(("bar", "built")), frozenset(("tool", WRIST))
     assert by_label["a"]["margin"] == by_label["b"]["margin"] == 0.01
     assert by_label["a"]["pair_margins"] == {built: pytest.approx(0.002), own: 0.0}
-    # "b" is clamped by the goal posture only, and a tool keeps its half millimetre from its own arm.
-    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0005}
+    # "b" is clamped by the goal posture only, and a tool keeps its 1.5 mm from its own wrist_1.
+    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0015}
     keeps = info["carry_search"]["keeps"]
-    assert (keeps["plan_mm"], keeps["floor_mm"], keeps["own_arm_mm"]) == (10.0, 50.0, 0.5)
+    assert [keeps[key] for key in ("plan_mm", "floor_mm", "own_arm_mm", "wrist_1_mm")] == [10.0, 50.0, 0.5, 1.5]
     assert keeps == {**info["carry_search"]["margins"], "start_clamps": 2, "least_mm": {
         "self": {"mm": 12.0, "pair": ["robot/a", "robot/b"], "row": 1}}, "clamps": [
-        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 0.5, "own_arm": True},
+        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 1.5, "own_arm": True},
         {"pair": ["bar", "built"], "kept_mm": pytest.approx(2.0), "usual_mm": 10.0, "own_arm": False}]}
     assert "margins_s" in info["carry_search"]["timings"]
     said = "\n".join(lines)
     assert "goal posture 0: closer than the margins for bar - built 3.5 mm (usual 10)" in said
     assert "listed: 1 of 2 loading posture(s) keep the margins; closer for: " in said
-    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 0.5), bar - built 2 mm (usual 10)" in said
+    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 1.5), bar - built 2 mm (usual 10)" in said
 
 
 def test_with_margins_ends_that_keep_them_are_asked_about_and_searched_first(monkeypatch):

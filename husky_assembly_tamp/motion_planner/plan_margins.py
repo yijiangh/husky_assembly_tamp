@@ -8,6 +8,8 @@ The numbers and the clamp rule are the monitor's (teleop ``shared/planner/plan_m
 - a pair with the floor keeps ``FLOOR_MARGIN``;
 - a tool against the links of its own arm keeps ``OWN_ARM_MARGIN`` only: the bar's pose sets the wrists, and a
   wrist link sits a millimetre or two from its tool in many held postures;
+- a tool against the wrist_1 link of its own arm keeps ``WRIST_1_MARGIN`` (tamp's own rule, not yet teleop's): a
+  carry then ends with wrist_3 on the side the arms' way home can leave;
 - a pair that is closer at the path's start or goal keeps a little less than it has at the nearer one, rounded down
   to ``RESOLUTION`` (a clamp); 0 is contact only.
 
@@ -29,6 +31,14 @@ PLAN_MARGIN = 0.01
 FLOOR_MARGIN = 0.05
 #: What a tool keeps from the links of its own arm, metres (teleop ``tamp_route.OWN_ARM_MARGIN``).
 OWN_ARM_MARGIN = 0.0005
+#: What a tool keeps from the wrist_1 link of its own arm, metres. On each arm wrist_3 has a band about 70 deg wide
+#: in which the tool passes wrist_1 at 0.9 mm (left) or 1.1 mm (right) at best, whatever wrist_2 is: a path keeping
+#: 1.5 mm, the next step of ``RESOLUTION`` above that, cannot turn wrist_3 through the band. The monitor's way home
+#: cannot either: it keeps teleop's ``ARM_PLAN_MARGINS`` (``clearance.PLAN_DISTANCE``, 1 cm), clamped to 1.5 mm for
+#: this pair where a carry had ended 1.6 to 2 mm past the band, and then has no path.
+WRIST_1_MARGIN = 0.0015
+#: The link's name ends with this.
+WRIST_1_LINK = "wrist_1_link"
 #: How finely a clamp rounds down the margin of a pair closer than usual at an end, metres (teleop
 #: ``plan_margins.RESOLUTION``).
 RESOLUTION = 0.0005
@@ -56,7 +66,8 @@ class ArmPlanMargins:
     Attributes:
         parts (List[str]): every part a check of the world can name: the robot's links, the shown tools and bodies.
         floor (List[str]): the parts that are floor.
-        own_arm (Dict[Pair, float]): each tool against each link of its own arm -> ``OWN_ARM_MARGIN``.
+        own_arm (Dict[Pair, float]): each tool against each link of its own arm -> ``OWN_ARM_MARGIN``, against
+            its wrist_1 link ``WRIST_1_MARGIN``.
     """
 
     def __init__(self, world: Any, joint_names: Sequence[str], floor: Callable[[str], bool] = is_floor) -> None:
@@ -78,8 +89,8 @@ class ArmPlanMargins:
         # * A tool's own arm: the links named as its flange up to the last underscore ("left_ur_arm_").
         arms = {name: f"{robot}/{world.cell.get_end_effector_link_name(tool.attached_to_group).rsplit('_', 1)[0]}_"
                 for name, tool in state.tool_states.items() if tool.attached_to_group is not None}
-        self.own_arm = {frozenset((tool, part)): OWN_ARM_MARGIN for tool, arm in arms.items()
-                        for part in self.parts if part.startswith(arm)}
+        self.own_arm = {frozenset((tool, part)): WRIST_1_MARGIN if part.endswith(WRIST_1_LINK) else OWN_ARM_MARGIN
+                        for tool, arm in arms.items() for part in self.parts if part.startswith(arm)}
         self._measure = None
 
     def usual(self, first: str, second: str) -> float:
@@ -108,7 +119,7 @@ class ArmPlanMargins:
             Tuple[Dict[str, Any], List[Dict[str, Any]]]: the ``SearchCheck`` keywords (``margin``,
             ``pair_margins``), and the clamps, closest first: per pair closer than usual at an end ``pair`` (its
             two names, sorted), ``kept_mm``, ``usual_mm`` and ``own_arm`` (a tool and a link of its own arm). A
-            tool and its own arm are clamped only when closer than ``OWN_ARM_MARGIN``.
+            tool and its own arm are clamped only when closer than what they usually keep (``own_arm``).
         """
         kept: Dict[Pair, float] = {}
         for end in ends:

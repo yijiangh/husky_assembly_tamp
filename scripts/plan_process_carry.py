@@ -837,7 +837,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                              "into the follower model next to --drive-xicr (default: the model's own)")
     parser.add_argument("--drive-xicr-spread", type=float, default=XICR_SPREAD,
                         help="how far the true xICR may be from that, either way, metres (the monitor's xICR "
-                             "spread); 0 checks drive ins as planned only, not as followed")
+                             "spread); 0 checks drive ins as followed at that xICR alone")
     parser.add_argument("--drive-lead", type=float, default=LEAD,
                         help="straight drive onto the base pose, metres (the monitor's Lead m)")
     parser.add_argument("--drive-margin", type=float, default=BASE_PLAN_DISTANCE,

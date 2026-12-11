@@ -81,7 +81,7 @@ class DriveIn:
                 reserve (3 s), the second `SECOND_DIRECTION_S` more.
             log: Gets a line per answer.
             x_icr_spread: How far the robot's true xICR may be from its follower model's, either way, metres: a
-                path is simulated as followed at both ends and the model's. 0: paths are checked as planned only.
+                path is simulated as followed at both ends and the model's. 0: at the model's alone.
             follower: The follower's robot model; None: the robot's own, from crl_husky (`robot_model`).
             x_icr: The xICR the follower drives with and the robot's true one lies around, metres, as a wiggle
                 measured it (the monitor puts a wiggle's into the follower's model); None: the model's. Without a
@@ -100,9 +100,7 @@ class DriveIn:
         self.scene, action, _carry = carry_scene(process, bar_id, base=base)
         self.robot = action.robot
         self.x_icr_spread, self.follower, self.not_followed = float(x_icr_spread), follower, ""
-        if self.x_icr_spread <= 0.0:
-            self.follower, self.not_followed = None, "the xICR spread is 0"
-        elif follower is None:
+        if follower is None:
             self.follower, self.not_followed = robot_model(self.robot)
             if self.follower is None:
                 # ! Loud, and on the terminal even without a log: the answers are weaker than the monitor's.

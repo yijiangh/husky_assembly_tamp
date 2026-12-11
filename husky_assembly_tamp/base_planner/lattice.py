@@ -18,8 +18,8 @@ Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they f
 
 - With `Settings.follower`, as in the monitor: each move is checked as the follower drives it (`follow.driven`) at
   both ends of the xICR range, and the path found as the follower, simulated, drives it across the range.
-- ! Without it (no crl_husky, or a spread of 0) the search is geometry only: a move is checked where it is planned,
-  for one turning centre, and the path found by its waypoints.
+- ! Without it (no crl_husky) the search is geometry only: a move is checked where it is planned, for one turning
+  centre (`Settings.x_icr`), and the path found by its waypoints.
 - A path refused as followed is searched again within the direction's time, with a longer drive in (LONG_LEAD), then
   without that drive in. `plan_drive` tries a target with little room again moved a little (`roomier_goal`).
 - ! Not ported: `narrowed` (the slowing in narrow places).
@@ -189,9 +189,9 @@ class Settings:
 
     Attributes:
         x_icr: How far base_footprint lies ahead of the robot's turning centre, metres (negative: behind), as
-            crl_husky's xICR. Used without `follower`, whose xICR counts otherwise.
+            crl_husky's xICR. Used without `follower`, whose xICR counts otherwise; 0 is crl_husky's ideal drive.
         x_icr_spread: How far the robot's true xICR may be from the model's, either way, metres: moves are checked
-            as driven at both ends, the path found simulated at both ends and the model's. 0: geometry only.
+            as driven at both ends, the path found simulated at both ends and the model's. 0: the model's alone.
         follower: The robot model the onboard follower runs with (`follow.robot_model`); None: geometry only.
         lead: Straight drive onto the target, metres, from where the robot has room; 0 for none.
         turn_weight: Metres of driving one radian of turning on the spot is worth.
@@ -205,8 +205,7 @@ class Settings:
             none: the path as followed is checked with it.
     """
 
-    # * Cindy's turning-centre offset, from crl-husky `crl_husky/config/base_models/cindy_tiles.yaml`.
-    x_icr: float = -0.0171
+    x_icr: float = 0.0
     x_icr_spread: float = XICR_SPREAD
     follower: dict | None = None
     lead: float = LEAD
@@ -317,7 +316,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         return PlanResult(None, "cancelled" if abort.is_set() else reason, time.time() - started)
 
     # * The follower's model, when moves and the path found are checked as followed.
-    model = settings.follower if settings.x_icr_spread > 0.0 else None
+    model = settings.follower
     x_model = settings.x_icr if settings.follower is None else settings.follower["xICR"]
     # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading.
     ahead = -x_model
@@ -329,7 +328,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         low_icr, high_icr = xicr_range(x_model, settings.x_icr_spread)
         icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
         # The search checks the ends of the range only; the path as followed is checked at the ends and the model's.
-        ends = (low_icr, high_icr)
+        ends = (low_icr, high_icr) if high_icr > low_icr else (low_icr,)
         # How far the true turning centre may be from the follower's: a turn may leave the base this far off the
         # path per unit of chord turned.
         swing = settings.x_icr_spread

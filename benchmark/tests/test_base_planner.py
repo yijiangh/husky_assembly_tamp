@@ -116,9 +116,9 @@ def _drive_in(monkeypatch, model, bodies, **options) -> DriveIn:
 
 
 def _follower_off_by(monkeypatch, sideways: float, models: list | None = None) -> list:
-    """Fake the follower's simulation: with the low xICR the base drives the waypoints `sideways` metres to the
-    north, with the others the waypoints themselves. Returns the list that gets the waypoints of each simulation;
-    `models` gets the follower model and yICR of each."""
+    """Fake the follower's simulation: with an xICR below the model's the base drives the waypoints `sideways` metres
+    to the north, with the others the waypoints themselves. Returns the list that gets the waypoints of each
+    simulation; `models` gets the follower model and yICR of each."""
     calls = []
 
     def simulated(poses, model, spread, y_icr=None):
@@ -126,8 +126,8 @@ def _follower_off_by(monkeypatch, sideways: float, models: list | None = None) -
         if models is not None:
             models.append((model, y_icr))
         low, high = follow.xicr_range(model["xICR"], spread)
-        return [(low, np.array(poses) + (0.0, sideways, 0.0), ""), (model["xICR"], np.array(poses), ""),
-                (high, np.array(poses), "")]
+        return [(x_icr, np.array(poses) + (0.0, sideways if x_icr < model["xICR"] else 0.0, 0.0), "")
+                for x_icr in sorted({low, model["xICR"], high})]
 
     monkeypatch.setattr(lattice, "simulated", simulated)
     return calls
@@ -189,8 +189,8 @@ def test_start_inside_a_post_is_refused_at_once(world, model):
 
 def test_a_path_the_follower_drives_into_a_post_with_the_low_xicr_is_refused_in_the_monitors_words(
         monkeypatch, world, model):
-    """The planned line passes the post; the follower, 0.8 m off it with the low xICR, does not. Spread 0 and no
-    follower model keep the answer as planned."""
+    """The planned line passes the post; the follower, 0.8 m off it with the low xICR, does not. Spread 0 checks the
+    model's xICR alone, and no follower model keeps the answer as planned."""
     _follower_off_by(monkeypatch, 0.8)
     world.sync(_scene(model, [POST]))
     result = plan_drive(world, ROBOT, START, GOAL, time_limit=LIMIT, follower=FOLLOWER)
@@ -200,9 +200,10 @@ def test_a_path_the_follower_drives_into_a_post_with_the_low_xicr_is_refused_in_
     assert (refused["x_icr"], refused["what"]) == (pytest.approx(-0.0671), "hits post")
     assert refused["at"][1] == pytest.approx(0.8)
     assert result.follow["x_icrs"] == pytest.approx([-0.0671, -0.0171, 0.0329])
-    for options in ({"follower": FOLLOWER, "x_icr_spread": 0.0}, {}):
-        planned = plan_drive(world, ROBOT, START, GOAL, **options)
-        assert planned.direct and planned.traces is None and planned.follow["x_icrs"] == []
+    alone = plan_drive(world, ROBOT, START, GOAL, follower=FOLLOWER, x_icr_spread=0.0)
+    assert alone.direct and [x_icr for x_icr, _trace in alone.traces] == pytest.approx([-0.0171])
+    planned = plan_drive(world, ROBOT, START, GOAL)
+    assert planned.direct and planned.traces is None and planned.follow["x_icrs"] == []
 
 
 def test_the_follower_simulated_drives_a_free_turn_at_three_xicrs_and_gives_up_far_off_its_model(world, model):
@@ -325,10 +326,18 @@ def test_drive_in_checks_a_reused_path_as_followed_without_simulating_it_again(m
         assert refused["as_followed"][0]["what"] == "hits post" and refused["as_followed"][0]["x_icr"] < -0.06
     finally:
         drive.close()
-    # * Spread 0: the slanted bar drives, as planned.
-    drive = _drive_in(monkeypatch, model, [POST], follower=FOLLOWER, x_icr_spread=0.0)
+
+
+def test_drive_in_with_an_xicr_spread_of_0_checks_the_xicr_given_alone_as_followed(monkeypatch, model):
+    """As the monitor: the follower is still simulated, with the true xICR at the one given; the slanted bar, which
+    the follower drives clear of the post there, drives in."""
+    simulated = []
+    _follower_off_by(monkeypatch, 0.3, simulated)
+    drive = _drive_in(monkeypatch, model, [POST], follower=FOLLOWER, x_icr=-0.03, x_icr_spread=0.0)
     try:
-        assert drive(SLANTED) == "" and not drive.followed and drive.summary()["not_followed"] == "the xICR spread is 0"
+        assert drive(SLANTED) == "" and drive.followed and drive.not_followed == ""
+        assert [follower["xICR"] for follower, _y_icr in simulated] == [-0.03]
+        assert drive.summary()["follow"]["x_icrs"] == pytest.approx([-0.03])
     finally:
         drive.close()
 

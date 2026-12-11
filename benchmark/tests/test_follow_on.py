@@ -120,6 +120,24 @@ def test_an_end_whose_insert_brings_an_arm_link_within_the_plan_margin_of_the_fl
     assert moves.follow(END) == "" and moves.follow.room_at(END) == follow_on.ROOM_REACH
 
 
+def test_an_end_whose_retreat_brings_an_arm_link_within_the_plan_margin_of_a_built_bar_is_refused(monkeypatch):
+    moves = Moves(monkeypatch)
+    # A built bar against an arm link is asked about as a link's room.
+    built = SimpleNamespace(pair_class=lambda first, second: "robot_built")
+    assert moves.follow._asked(built, "bars/B2", "robot/right_ur_arm_wrist_1_link") == "link"
+    moves.least["retreat"] = {"link": {"mm": 7.5, "pair": ["bars/B2", "robot/right_ur_arm_wrist_1_link"], "row": 1}}
+    assert moves.follow(END) == ("retreat: an arm link keeps only 7.5 mm of 10 mm (bars/B2 - "
+                                 "robot/right_ur_arm_wrist_1_link, after waypoint 1 of 3)")
+    assert moves.follow.keyframes == [] and moves.follow.room_at(END) is None
+
+
+def test_an_ends_room_is_told_up_to_the_reach(monkeypatch):
+    moves = Moves(monkeypatch)
+    moves.least["insert"] = {"link": {"mm": 150.0, "pair": ["a", "floor"], "row": 0}}
+    moves.least["retreat"] = {"link": {"mm": 120.0, "pair": ["a", "bars/B2"], "row": 0}}
+    assert moves.follow(END) == "" and moves.follow.room_at(END) == follow_on.ROOM_REACH
+
+
 def test_what_a_pair_is_asked_about_for():
     follow = object.__new__(FollowOn)
     follow.own = {"bars/B1", "joints/J1-2_male"}

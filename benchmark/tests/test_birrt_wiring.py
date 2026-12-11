@@ -478,6 +478,15 @@ def test_a_free_plan_cancelled_during_its_search_answers_cancelled_and_keeps_its
     assert path is not None and "failure_reason" not in info
 
 
+def test_a_free_plan_whose_flag_is_set_before_it_starts_checks_nothing_and_answers_cancelled(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    abort = threading.Event()
+    abort.set()
+    ran = cancelling_checks(monkeypatch, abort, at=0)
+    path, info = free_plan(monkeypatch, wiring, abort)
+    assert path is None and info["failure_reason"] == "cancelled" and ran == []
+
+
 def test_each_step_after_the_search_says_that_it_starts(monkeypatch):
     wiring = Wiring(monkeypatch)
     wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)

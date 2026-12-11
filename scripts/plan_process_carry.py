@@ -572,16 +572,20 @@ def plan_carry(args) -> int:
         drive = DriveIn(process, args.bar, names, station, base=base, margin=args.drive_margin,
                         time_limit=args.drive_time_limit, log=lambda line: print(line[:200]),
                         x_icr_spread=args.drive_xicr_spread, x_icr=args.drive_xicr, lead=args.drive_lead,
-                        narrow_margin=args.drive_narrow_margin)
+                        narrow_margin=args.drive_narrow_margin, y_icr=args.drive_yicr,
+                        steering_efficiency=args.drive_steering_efficiency)
         print(f"[plan] the start must be a loading posture the base can drive in with from the station at "
               f"({args.station[0]:.2f}, {args.station[1]:.2f}) m, {args.station[2]:.0f} deg")
         if drive.followed:
+            y_icr = "the model's" if drive.y_icr is None else f"{drive.y_icr:+.4f} m"
             print(f"[plan] a drive in must be clear as the follower drives it, simulated with the true xICR at the "
                   f"{'wiggle' if args.drive_xicr is not None else 'model'}'s ({drive.follower['xICR']:+.4f} m) and "
-                  f"{drive.x_icr_spread:.3f} m either side; lead {drive.lead:.2f} m, margin {drive.margin:.2f} m, "
-                  f"{drive.narrow_margin:.3f} m in narrow places")
+                  f"{drive.x_icr_spread:.3f} m either side, yICR {y_icr}, steering efficiency "
+                  f"{drive.follower['steering_efficiency']:.3f}; lead {drive.lead:.2f} m, margin "
+                  f"{drive.margin:.2f} m, {drive.narrow_margin:.3f} m in narrow places")
         else:
-            print(f"[plan] ! drive ins are NOT checked as followed, as planned only: {drive.not_followed}")
+            print(f"[plan] ! drive ins are NOT checked as followed, as planned only about xICR {drive.x_icr:+.4f} m: "
+                  f"{drive.not_followed}")
     elif args.cdfm_backend == "prm" or args.starts_file:
         print("[plan] ! loading postures are NOT checked for the drive in (no --station, or --no-drive-in)")
     # * The arms travel to the loading posture empty, from home: keep only a carry whose loading posture they reach.
@@ -823,7 +827,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--drive-xicr", type=float, default=None,
                         help="the drive in's turning centre, metres, as the monitor's base wiggle measured it "
                              "(crl_husky's xICR, e.g. -0.017): the follower drives with it and the true one lies "
-                             "around it (default: the robot's follower model's)")
+                             "around it; without crl_husky the drive in is planned about it (default: the robot's "
+                             "follower model's)")
+    parser.add_argument("--drive-yicr", type=float, default=None,
+                        help="the base's yICR, metres, as the monitor's base wiggle measured it (its left offset): "
+                             "the drive in is simulated as followed with it (default: the follower model's)")
+    parser.add_argument("--drive-steering-efficiency", type=float, default=None,
+                        help="the follower's steering efficiency, as the monitor's base wiggle measured it: it goes "
+                             "into the follower model next to --drive-xicr (default: the model's own)")
     parser.add_argument("--drive-xicr-spread", type=float, default=XICR_SPREAD,
                         help="how far the true xICR may be from that, either way, metres (the monitor's xICR "
                              "spread); 0 checks drive ins as planned only, not as followed")

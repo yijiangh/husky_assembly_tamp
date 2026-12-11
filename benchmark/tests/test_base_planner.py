@@ -115,13 +115,16 @@ def _drive_in(monkeypatch, model, bodies, **options) -> DriveIn:
     return DriveIn(None, "B1", JOINTS, START, **options)
 
 
-def _follower_off_by(monkeypatch, sideways: float) -> list:
+def _follower_off_by(monkeypatch, sideways: float, models: list | None = None) -> list:
     """Fake the follower's simulation: with the low xICR the base drives the waypoints `sideways` metres to the
-    north, with the others the waypoints themselves. Returns the list that gets the waypoints of each simulation."""
+    north, with the others the waypoints themselves. Returns the list that gets the waypoints of each simulation;
+    `models` gets the follower model and yICR of each."""
     calls = []
 
-    def simulated(poses, model, spread):
+    def simulated(poses, model, spread, y_icr=None):
         calls.append(poses)
+        if models is not None:
+            models.append((model, y_icr))
         low, high = follow.xicr_range(model["xICR"], spread)
         return [(low, np.array(poses) + (0.0, sideways, 0.0), ""), (model["xICR"], np.array(poses), ""),
                 (high, np.array(poses), "")]
@@ -222,6 +225,18 @@ def test_the_follower_simulated_drives_a_free_turn_at_three_xicrs_and_gives_up_f
     assert f"with xICR {cindy['xICR'] - 0.3:+.3f} m at (" in refused.reason
 
 
+def test_the_follower_is_simulated_with_the_bases_yicr_when_one_is_given():
+    """crl_husky's base, turning on the spot with a yICR, moves off where it turns without one."""
+    pytest.importorskip("crl_husky.follow_sim", reason="needs crl_husky")
+    cindy, why = follow.robot_model("robots/cindy")
+    assert cindy is not None, why
+    turn = [START, (START[0], START[1], START[2] + math.pi / 2.0)]
+    (_x_icr, plain, _why), = follow.simulated(turn, cindy, 0.0)
+    (_x_icr, offset, _why), = follow.simulated(turn, cindy, 0.0, 0.05)
+    rows = min(len(plain), len(offset))
+    assert np.abs(plain[:rows, :2] - offset[:rows, :2]).max() > 0.005
+
+
 def test_with_a_follower_model_the_search_checks_its_moves_as_driven_at_both_ends_of_the_xicr_range(
         monkeypatch, world, model):
     """As the monitor: a move that turns is checked where the follower drives it with the true xICR at either end
@@ -318,20 +333,24 @@ def test_drive_in_checks_a_reused_path_as_followed_without_simulating_it_again(m
         drive.close()
 
 
-def test_drive_in_plans_with_the_monitors_settings_given_and_a_wiggles_xicr_in_the_follower_model(monkeypatch, model):
-    """The xICR given replaces the follower model's, and the lead, margins and spread reach the search."""
-    asked = {}
+def test_drive_in_plans_with_the_monitors_settings_given_and_a_wiggles_values_in_the_follower_model(monkeypatch, model):
+    """As the monitor: a wiggle's xICR and steering efficiency replace the follower model's, its yICR is the base's in
+    the simulation, and the lead, margins and spread reach the search."""
+    asked, simulated = {}, []
     plan_drive = drive_in.plan_drive
     monkeypatch.setattr(drive_in, "plan_drive", lambda *args, **more: asked.update(more) or plan_drive(*args, **more))
-    _follower_off_by(monkeypatch, 0.0)
+    _follower_off_by(monkeypatch, 0.0, simulated)
     drive = _drive_in(monkeypatch, model, [], follower=FOLLOWER, x_icr=-0.03, x_icr_spread=0.02, lead=0.3,
-                      margin=0.08, narrow_margin=0.04)
+                      margin=0.08, narrow_margin=0.04, y_icr=0.015, steering_efficiency=1.65)
     try:
         assert drive(ALONG) == ""
-        assert asked["follower"] == {"xICR": -0.03} and FOLLOWER == {"xICR": -0.0171}
+        wiggled = {"xICR": -0.03, "steering_efficiency": 1.65}
+        assert asked["follower"] == wiggled and FOLLOWER == {"xICR": -0.0171}
+        assert simulated and all(entry == (wiggled, 0.015) for entry in simulated)
         assert (asked["x_icr_spread"], asked["lead"], asked["narrow_margin"]) == (0.02, 0.3, 0.04)
         summary = drive.summary(ALONG)
-        assert (summary["x_icr"], summary["lead"]) == (-0.03, 0.3)
+        assert (summary["x_icr"], summary["y_icr"], summary["steering_efficiency"]) == (-0.03, 0.015, 1.65)
+        assert summary["lead"] == 0.3
         assert (summary["margin"], summary["narrow_margin"]) == (0.08, 0.04)
         assert summary["follow"]["x_icrs"] == pytest.approx([-0.05, -0.03, -0.01]) and summary["moved"] == ""
     finally:
@@ -339,18 +358,24 @@ def test_drive_in_plans_with_the_monitors_settings_given_and_a_wiggles_xicr_in_t
 
 
 def test_drive_in_without_crl_husky_plans_as_before_and_says_it_is_not_checked_as_followed(monkeypatch, model):
-    """crl_husky cannot be imported: a loud line, `followed` False in the summary, and the answers as planned."""
+    """crl_husky cannot be imported: a loud line, `followed` False in the summary, and the answers as planned, about
+    the xICR given."""
     for name in ("crl_husky", "crl_husky.base_model", "crl_husky.config_resolver", "crl_husky.follow_sim"):
         monkeypatch.setitem(sys.modules, name, None)
     monkeypatch.setattr(lattice, "simulated", lambda *args: pytest.fail("simulated without crl_husky"))
+    searched = []
+    plan = lattice.plan
+    monkeypatch.setattr(lattice, "plan", lambda *args: searched.append(args[5]) or plan(*args))
     lines = []
-    drive = _drive_in(monkeypatch, model, [POST], log=lines.append)
+    drive = _drive_in(monkeypatch, model, [POST], log=lines.append, x_icr=-0.12, steering_efficiency=1.65)
     try:
         assert not drive.followed and "crl_husky cannot be imported" in drive.not_followed
         assert any("NOT CHECKED AS FOLLOWED" in line and "crl_husky" in line for line in lines)
         assert drive(ALONG) == ""
+        assert [(settings.follower, settings.x_icr) for settings in searched] == [(None, -0.12)]
         summary = drive.summary(ALONG)
         assert summary["followed"] is False and "crl_husky cannot be imported" in summary["not_followed"]
+        assert (summary["x_icr"], summary["steering_efficiency"]) == (-0.12, None)
         assert summary["direct"] and summary["follow"]["x_icrs"] == []
     finally:
         drive.close()

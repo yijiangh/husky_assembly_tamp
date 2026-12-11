@@ -1,10 +1,11 @@
 # * Copy of husky-assembly-teleop `husky_assembly_teleop/plugins/base_planner/algorithms/lattice.py` at monitor commit
 # * d88e4fdc. Kept close to the original so it can be re-synced: what is not listed here is verbatim.
-# * Cut: the viser `Lattice` class, the FOLLOWED layers, a true xICR apart from the follower model's (a wiggle's
-# *      goes into `Settings.follower`), `BasePath` and its timing, `PlanResult.hit` and `closest`, `_named`,
-# *      `_headline` and what `_plan_one` did with `stuck`.
+# * Cut: the viser `Lattice` class, the FOLLOWED layers, `Settings.true_x_icr` and `follower_wiggle` (a wiggle's xICR
+# *      and steering efficiency go into `Settings.follower`, as the monitor's `planned_model` puts them), `BasePath`
+# *      and its timing, `PlanResult.hit` and `closest`, `_named`, `_headline` and what `_plan_one` did with `stuck`.
 # * Changed:
 # * - `Settings`: `x_icr`, `time_limit` and `follower` (the model itself) instead of `follower_model` (its name).
+# *   `true_y_icr` is the monitor's at commit 93e26a08, handed to `follow.simulated`.
 # * - `plan`: no `hit` in its results; the time limits are the settings'.
 # * - `_plan_one`: without `Settings.follower` (marked "Geometry only") one turning centre and no swing, and `hits`
 # *   checks the poses of the turning centre's path instead of `follow.driven`; `follows` checks the returned
@@ -200,6 +201,8 @@ class Settings:
         time_limit: Seconds per search direction: the first gives up this long after `plan` started, the second
             twice as long after it, each FINISH_RESERVE earlier.
         second_limit: Seconds the second direction gets after the first gave up; None: `time_limit`.
+        true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the model's. The follower knows
+            none: the path as followed is checked with it.
     """
 
     # * Cindy's turning-centre offset, from crl-husky `crl_husky/config/base_models/cindy_tiles.yaml`.
@@ -218,6 +221,7 @@ class Settings:
     # ! Not in the monitor either: for the same question, where the second direction seldom finds what the first
     #   did not.
     second_limit: float | None = None
+    true_y_icr: float | None = None
 
 
 def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, settings: Settings = Settings(),
@@ -401,7 +405,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         if model is None:
             return True
         began = time.time()
-        drives = simulated(poses, model, settings.x_icr_spread)
+        drives = simulated(poses, model, settings.x_icr_spread, settings.true_y_icr)
         follow["x_icrs"] = [icr for icr, _trace, _why in drives]
         follow["simulate_s"] += time.time() - began
         began = time.time()
@@ -1519,7 +1523,8 @@ def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[t
 def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE_PLAN_DISTANCE,
                time_limit: float = 8.0, one_way_no: bool = True, second_limit: float | None = None,
                follower: dict | None = None, x_icr_spread: float = XICR_SPREAD, lead: float = LEAD,
-               narrow_margin: float = NARROW_MARGIN) -> PlanResult[np.ndarray]:
+               narrow_margin: float = NARROW_MARGIN, x_icr: float | None = None,
+               true_y_icr: float | None = None) -> PlanResult[np.ndarray]:
     """Plan a collision-free base path from start to goal (x, y, yaw), the robot's arms and what it holds as synced.
 
     As the monitor's `search_base`, without its slowing: with no path to the goal as given, one with little room is
@@ -1540,13 +1545,16 @@ def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE
         x_icr_spread: `Settings.x_icr_spread`.
         lead: `Settings.lead`.
         narrow_margin: `Settings.narrow_margin`.
+        x_icr: `Settings.x_icr`, the turning centre planned about without `follower`; None: the settings' default.
+        true_y_icr: `Settings.true_y_icr`.
 
     Returns:
         PlanResult[np.ndarray]: The path's waypoints (x, y, yaw), shape (N, 3), yaw unwrapped, with its `traces`
         as followed; or why there is none to the goal as given.
     """
     settings = Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no, second_limit=second_limit,
-                        follower=follower, x_icr_spread=x_icr_spread, lead=lead, narrow_margin=narrow_margin)
+                        follower=follower, x_icr_spread=x_icr_spread, lead=lead, narrow_margin=narrow_margin,
+                        true_y_icr=true_y_icr, **({} if x_icr is None else {"x_icr": float(x_icr)}))
 
     def planned(goal_here) -> PlanResult[np.ndarray]:
         narrow, close = drive_margins(world, own, start, goal, margin, narrow_margin, moved=goal_here)

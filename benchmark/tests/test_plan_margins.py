@@ -1,4 +1,5 @@
-"""Checks for ``plan_margins``: the monitor's arm plan margins, their clamps and a path's least distances.
+"""Checks for ``plan_margins`` (the monitor's arm plan margins, their clamps and a path's least distances) and for
+what ``plan_process_carry.py`` makes of its options.
 
 No robot and no cell: the world is a stand-in that says how close its pairs are. Run with::
 
@@ -169,3 +170,16 @@ def test_the_script_plans_with_margins_by_default_from_a_starts_file_and_at_cont
     assert asked == [True, False, True, False, False]
     assert script.main(base + ["--margins"]) == 1 and script.main(base + ["--cdfm-backend", "prm", "--margins"]) == 1
     assert "--margins is for the BiRRT with --starts-file" in capsys.readouterr().out
+
+
+def test_the_script_takes_a_wiggles_yicr_and_steering_efficiency_for_the_drive_in(monkeypatch, tmp_path):
+    """The flag names the monitor hands a wiggle's values with; without them, the follower model's."""
+    script = _script()
+    (tmp_path / "process.json").write_text("{}")
+    asked = []
+    monkeypatch.setattr(script, "require_core", lambda: None)
+    monkeypatch.setattr(script, "plan_carry", lambda args: asked.append(args) or 0)
+    base = [str(tmp_path), "--bar", "B1", "--save-dir", str(tmp_path)]
+    assert script.main(base + ["--drive-yicr", "0.015", "--drive-steering-efficiency", "1.65"]) == 0
+    assert script.main(base) == 0
+    assert [(args.drive_yicr, args.drive_steering_efficiency) for args in asked] == [(0.015, 1.65), (None, None)]

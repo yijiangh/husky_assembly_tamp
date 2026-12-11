@@ -144,13 +144,14 @@ def robot_model(robot_id: str) -> tuple[dict | None, str]:
         return None, f"no follower model for {robot_id}: {error}"
 
 
-def simulated(poses, model: dict, spread: float) -> list[tuple[float, np.ndarray, str]]:
+def simulated(poses, model: dict, spread: float, y_icr: float | None = None) -> list[tuple[float, np.ndarray, str]]:
     """Drive `poses` with the follower, the base's true xICR at the model's and `spread` either side of it.
 
     Args:
         poses: (x, y, yaw) base_footprint waypoints as sent to the follower.
         model: The follower's robot model (`robot_model`).
         spread: How far the true xICR may be from the model's, metres.
+        y_icr: The base's true yICR, metres (a wiggle's left offset); None for the model's. The follower knows none.
 
     Returns:
         list[tuple[float, np.ndarray, str]]: Per xICR, lowest first: the xICR, the base's (x, y, yaw) every control
@@ -158,5 +159,5 @@ def simulated(poses, model: dict, spread: float) -> list[tuple[float, np.ndarray
     """
     followed = _crl_husky()[0]
     low, high = xicr_range(model["xICR"], spread)
-    return [(float(x_icr), *followed(poses, x_icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED))
+    return [(float(x_icr), *followed(poses, x_icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, y_icr))
             for x_icr in sorted({low, model["xICR"], high})]

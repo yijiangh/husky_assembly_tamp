@@ -56,6 +56,7 @@ class DriveIn:
             per path its search found that the follower drove into something or did not finish, the `x_icr`,
             `what` and `at` (x, y).
         followed: Whether paths are checked as the follower, simulated, drives them; `not_followed` says why not.
+        x_icr: The turning centre paths are checked about, metres, as crl_husky's xICR.
         follow: The checks as followed so far: `x_icrs` simulated, `simulate_s`, `trace_check_s`, `paths_refused`
             (paths found, then refused as followed) and `reuses_refused` (earlier paths not reused for it).
         left_out: Other robots left out of the scene because the process does not say where they are, and why.
@@ -65,7 +66,8 @@ class DriveIn:
                  margin: float = BASE_PLAN_DISTANCE, time_limit: float = 10.0,
                  log: Optional[Callable[[str], None]] = None, x_icr_spread: float = XICR_SPREAD,
                  follower: Optional[Dict[str, float]] = None, x_icr: Optional[float] = None, lead: float = LEAD,
-                 narrow_margin: float = NARROW_MARGIN) -> None:
+                 narrow_margin: float = NARROW_MARGIN, y_icr: Optional[float] = None,
+                 steering_efficiency: Optional[float] = None) -> None:
         """Build the scene of the bar's carry as the drive sees it; the world opens with the first question.
 
         Args:
@@ -82,9 +84,14 @@ class DriveIn:
                 path is simulated as followed at both ends and the model's. 0: paths are checked as planned only.
             follower: The follower's robot model; None: the robot's own, from crl_husky (`robot_model`).
             x_icr: The xICR the follower drives with and the robot's true one lies around, metres, as a wiggle
-                measured it (the monitor puts a wiggle's into the follower's model); None: the model's.
+                measured it (the monitor puts a wiggle's into the follower's model); None: the model's. Without a
+                follower model, the turning centre planned about.
             lead: Straight drive onto the target, metres (the monitor's "Lead m").
             narrow_margin: Where nothing keeps `margin`, keep this far, metres (the monitor's "Narrow margin m").
+            y_icr: The robot's true yICR, metres, as a wiggle measured it (its left offset): paths are simulated as
+                followed with it; None: the model's.
+            steering_efficiency: The follower's steering efficiency, as a wiggle measured it, put into its model
+                next to `x_icr`; None: the model's.
         """
         self.names, self.log = list(joint_names_12), log
         self.station = tuple(float(value) for value in station)
@@ -100,9 +107,15 @@ class DriveIn:
             if self.follower is None:
                 # ! Loud, and on the terminal even without a log: the answers are weaker than the monitor's.
                 (self.log or print)(f"[!] [drive-in] NOT CHECKED AS FOLLOWED, geometry only: {self.not_followed}")
-        if self.follower is not None and x_icr is not None:
-            self.follower = {**self.follower, "xICR": float(x_icr)}
+        if self.follower is not None:
+            # * As the monitor's `planned_model` puts a wiggle's values into the follower model.
+            wiggle = {"xICR": x_icr, "steering_efficiency": steering_efficiency}
+            self.follower = {**self.follower, **{key: float(value) for key, value in wiggle.items()
+                                                 if value is not None}}
         self.followed = self.follower is not None
+        self.x_icr = (float(self.follower["xICR"]) if self.follower is not None
+                      else Settings().x_icr if x_icr is None else float(x_icr))
+        self.y_icr = None if y_icr is None else float(y_icr)
         self.follow: Dict[str, Any] = {"x_icrs": [], "simulate_s": 0.0, "trace_check_s": 0.0, "paths_refused": 0,
                                        "reuses_refused": 0}
         scene = self.scene
@@ -203,7 +216,7 @@ class DriveIn:
         return plan_drive(self.world, self.robot, self.station, self.goal, self.margin,
                           self.time_limit if time_limit is None else float(time_limit),
                           second_limit=SECOND_DIRECTION_S, follower=self.follower, x_icr_spread=self.x_icr_spread,
-                          lead=self.lead, narrow_margin=self.narrow_margin)
+                          lead=self.lead, narrow_margin=self.narrow_margin, x_icr=self.x_icr, true_y_icr=self.y_icr)
 
     def expect(self, conf12: Sequence[float], result: Callable[[], Any]) -> None:
         """Say that a posture's search runs elsewhere: its answer calls `result` for what `search` returned there
@@ -228,9 +241,8 @@ class DriveIn:
                     return f"at the {name}, {part} is in collision with {other}", False, []
             # * A path found for another posture, walked with these arms as the search checks its own: its
             # * waypoints, then its traces as followed, which the posture does not change.
-            x_icr = Settings().x_icr if self.follower is None else self.follower["xICR"]
-            turn_step = yaw_step(world, robot, (x_icr,))
-            trace_step = yaw_step(world, robot, (*xicr_range(x_icr, self.x_icr_spread), x_icr))
+            turn_step = yaw_step(world, robot, (self.x_icr,))
+            trace_step = yaw_step(world, robot, (*xicr_range(self.x_icr, self.x_icr_spread), self.x_icr))
             for index, (points, _direct, traces) in enumerate(self._paths):
                 poses = [tuple(points[0])] + densify(points, POSITION_STEP, turn_step)
                 if not all(world._hit(robot, pose, narrow) is None for pose in poses):
@@ -293,16 +305,18 @@ class DriveIn:
         Returns:
             Dict[str, Any]: `station`, `goal`, `margin`, `time_limit`, `asks`, `accepted` (postures that can drive
             in), `reused`, `seconds`, `refused`, `followed` (with `not_followed`, why not), `x_icr_spread` and
-            `follow`, `x_icr` (the follower's, None when not followed), `lead` and `narrow_margin`; and for an
-            accepted `conf12` its path as `points` ([[x, y, yaw], ...]), `length_m`, `direct` and `moved` (how its
-            target moved for room, "" if it ends at the goal).
+            `follow`, `x_icr`, `y_icr` (None: the model's), `steering_efficiency` (the follower's, None when not
+            followed), `lead` and `narrow_margin`; and for an accepted `conf12` its path as `points`
+            ([[x, y, yaw], ...]), `length_m`, `direct` and `moved` (how its target moved for room, "" if it ends at
+            the goal).
         """
         out = {"station": list(self.station), "goal": list(self.goal), "margin": self.margin,
                "time_limit": self.time_limit, "asks": self.asks, "accepted": len(self._accepted), "reused": self.reused,
                "seconds": round(self.seconds, 3), "refused": [dict(entry) for entry in self.refused],
                "followed": self.followed, "not_followed": self.not_followed, "x_icr_spread": self.x_icr_spread,
-               "x_icr": None if self.follower is None else self.follower["xICR"], "lead": self.lead,
-               "narrow_margin": self.narrow_margin,
+               "x_icr": self.x_icr, "y_icr": self.y_icr,
+               "steering_efficiency": None if self.follower is None else self.follower.get("steering_efficiency"),
+               "lead": self.lead, "narrow_margin": self.narrow_margin,
                "follow": {key: round(value, 3) if isinstance(value, float) else value
                           for key, value in self.follow.items()}}
         # * By distance, not by `_key`: a planned path's first waypoint is the accepted posture up to rounding.

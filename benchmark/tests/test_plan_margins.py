@@ -183,3 +183,24 @@ def test_the_script_takes_a_wiggles_yicr_and_steering_efficiency_for_the_drive_i
     assert script.main(base + ["--drive-yicr", "0.015", "--drive-steering-efficiency", "1.65"]) == 0
     assert script.main(base) == 0
     assert [(args.drive_yicr, args.drive_steering_efficiency) for args in asked] == [(0.015, 1.65), (None, None)]
+
+
+def test_the_script_says_which_checks_of_the_birrt_from_a_starts_file_a_run_does_not_make():
+    """The roadmap, a start fixed by --start-from and a start the BiRRT derives each name what they leave out."""
+    script = _script()
+
+    def args(**more):
+        return SimpleNamespace(**{"cdfm_backend": "birrt", "starts_file": "", "goal": "frames", **more})
+
+    assert script.checks_left_out(args(starts_file="starts.json"), None, None) == ([], "")
+    left_out, line = script.checks_left_out(args(cdfm_backend="prm"), None, "drive")
+    assert line == ("[plan] ! NOT checked with the roadmap backend (only the BiRRT with --starts-file checks them): "
+                    "the arms' travel to the loading posture; the authored goal posture searched to first; shoulder "
+                    "pan swings over 135 deg ranked last; the drive in per arm posture (one refused drops its whole "
+                    "loading pose)")
+    assert line.endswith("; ".join(left_out))
+    left_out, line = script.checks_left_out(args(goal="carry"), {"path": []}, None)
+    assert line.startswith("[plan] ! NOT checked with the start fixed by --start-from") and left_out == [
+        "the arms' travel to the loading posture", "shoulder pan swings over 135 deg ranked last"]
+    left_out, line = script.checks_left_out(args(), None, None)
+    assert line.startswith("[plan] ! NOT checked with the start the BiRRT derives") and left_out[-1] == "the drive in"

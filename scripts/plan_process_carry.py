@@ -61,7 +61,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # * The package sits one level up from scripts/; the sibling checkouts
 # * (compas_fab, the core) are put on the path by the benchmark package.
@@ -103,6 +103,7 @@ from husky_assembly_tamp.motion_planner import ssik_ik  # noqa: E402
 from husky_assembly_tamp.motion_planner.carry_search import (  # noqa: E402
     CLASS_ORDER,
     PAIR_TIMES,
+    PAN_SWING,
     plan_carry as plan_birrt_carry,
 )
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt.smooth import (  # noqa: E402
@@ -194,7 +195,8 @@ def follow_on_summary(follow: Optional[FollowOn], names: Sequence[str], confs, i
 
 def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, confs, info: Optional[dict],
                    base_shift: str, goal: str, follow_on: Optional[Dict[str, Any]] = None,
-                   drive_in: Optional[Dict[str, Any]] = None, start_from: str = "") -> Dict[str, Any]:
+                   drive_in: Optional[Dict[str, Any]] = None, start_from: str = "",
+                   not_checked: Sequence[str] = ()) -> Dict[str, Any]:
     """Write a small summary of one bar-carry plan, next to the solved file.
 
     Args:
@@ -209,6 +211,8 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         follow_on (Optional[Dict[str, Any]]): the follow-on check's result (``follow_on_summary``), when it ran.
         drive_in (Optional[Dict[str, Any]]): the drive-in check's result (``DriveIn.summary``), when it ran.
         start_from (str): the carry file the plan started from (``--start-from``), "" for a derived start.
+        not_checked (Sequence[str]): the checks of the BiRRT with ``--starts-file`` this run did not make
+            (``checks_left_out``).
 
     Returns:
         Dict[str, Any]: the summary written.
@@ -219,7 +223,7 @@ def save_plan_info(path: str, movement_id: str, backend: str, seconds: float, co
         "movement": movement_id, "backend": backend, "ok": confs is not None, "plan_s": float(seconds),
         "n_waypoints": None if confs is None else len(confs), "failure_reason": info.get("failure_reason"),
         "base_shift": base_shift, "goal": goal, "follow_on": follow_on, "drive_in": drive_in,
-        "start_from": start_from, "strict_contacts": info.get("strict_contacts"),
+        "start_from": start_from, "not_checked": list(not_checked), "strict_contacts": info.get("strict_contacts"),
         # The two ends: which IK solutions they are, the goal joints planned to, and where the path ends.
         "ik_solutions": info.get("ik_solutions"), "start_near_limit": info.get("start_near_limit"),
         "goal_conf": (info.get("context") or {}).get("goal_conf") or info.get("goal_conf"),
@@ -458,6 +462,34 @@ def class_order_for(args) -> Optional[List[str]]:
     return None if args.class_order == "any" else args.class_order.split(",")
 
 
+def checks_left_out(args, seed, drive) -> Tuple[List[str], str]:
+    """The checks only the BiRRT with ``--starts-file`` makes (``carry_search``) that this run does not, and the line
+    saying so; none for that BiRRT, which says itself when it leaves out the travel.
+
+    Args:
+        args: the parsed arguments.
+        seed: the carry the start is fixed at (``--start-from``), or None.
+        drive: the drive-in check, or None when it does not run.
+
+    Returns:
+        Tuple[List[str], str]: the checks not made, and the line ("" when none).
+    """
+    if args.cdfm_backend == "birrt" and args.starts_file:
+        return [], ""
+    left_out = ["the arms' travel to the loading posture"]
+    if args.goal == "frames":
+        left_out.append("the authored goal posture searched to first")
+    left_out.append(f"shoulder pan swings over {np.degrees(PAN_SWING):.0f} deg ranked last")
+    if args.cdfm_backend == "prm" and drive is not None:
+        left_out.append("the drive in per arm posture (one refused drops its whole loading pose)")
+    elif args.cdfm_backend == "birrt" and seed is None:
+        left_out.append("the drive in")
+    why = ("the roadmap backend" if args.cdfm_backend == "prm" else "the start fixed by --start-from"
+           if seed is not None else "the start the BiRRT derives")
+    return left_out, (f"[plan] ! NOT checked with {why} (only the BiRRT with --starts-file checks them): "
+                      + "; ".join(left_out))
+
+
 def plan_carry(args) -> int:
     """Plan the carry of one bar and save what came out.
 
@@ -600,6 +632,9 @@ def plan_carry(args) -> int:
               f"({args.travel_tries} tries of {args.travel_time_limit:.0f} s)")
     elif args.cdfm_backend == "birrt" and args.starts_file:
         print("[plan] ! the arms' travel to the loading posture is NOT checked (--no-margins or --no-travel-check)")
+    not_checked, line = checks_left_out(args, seed, drive)
+    if line:
+        print(line)
     authored = goal_joints(movement, robot, names)
     if prm_options and goal_frames is not None:
         # * The same arm posture a whole turn apart may or may not let the insert stay inside the joint limits: the
@@ -640,7 +675,8 @@ def plan_carry(args) -> int:
         summary = save_plan_info(
             plan_info_path(solved), movement.id, args.cdfm_backend, plan_s, confs, info, args.base_shift, args.goal,
             follow_on_summary(follow, names, confs, info, authored),
-            drive.summary(confs[0] if confs is not None else None) if drive is not None else None, seed_file)
+            drive.summary(confs[0] if confs is not None else None) if drive is not None else None, seed_file,
+            not_checked)
         if follow is not None:
             follow.close()
         if travel is not None:

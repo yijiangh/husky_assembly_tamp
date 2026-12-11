@@ -836,7 +836,8 @@ def test_a_pair_that_swings_a_shoulder_pan_is_asked_about_and_searched_after_the
     # It comes last, but is not refused: it gives the carry when the others give none, and the record says its turn.
     assert confs is not None and info["carry_search"]["start"]["label"] == "swings"
     assert info["carry_search"]["start"]["pan_travel_deg"] == pytest.approx(140.0 + np.degrees(0.1))
-    assert "1 of 2 pair(s) turn a shoulder pan by more than 135 deg, they come last" in "\n".join(lines)
+    assert ("1 of 2 pair(s) turn a shoulder pan by more than 135 deg, they come after the others to as good a goal "
+            "posture") in "\n".join(lines)
     # Up to the limit a pan's turn does not rank: 120 deg goes first for its room.
     swung[0] = POSTURE[0] - np.radians(120.0)
     carry = Carry(monkeypatch, {"listed": [start("turns", conf=swung), start("far", pose=1, conf=POSTURE - 0.2)]})

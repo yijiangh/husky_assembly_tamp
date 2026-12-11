@@ -1,27 +1,24 @@
 """A bar's carry planned by the bar-space search (BiRRT), which picks its own loading posture and goal posture.
 
-The search needs both ends given, on the same IK solutions. :func:`plan_carry` finds them, by four rules:
+The search needs both ends given, on the same IK solutions. :func:`plan_carry` finds them, by five rules:
 
 1. The classes of loading poses are tried in a wanted order (``CLASS_ORDER``).
 2. The drive in comes first: no loading pose is searched from before ``start_accept`` took it (can the base drive
-   in with the arms like this?), each arm posture of a pose asked on its own. The best few poses of every class are asked before any search; a class asks on,
-   in rank order, while it has none that drives in (up to ``DRIVE_GIVE_UP`` poses) and before each further round
-   of searches (``DRIVE_CHECKS``).
-   A refusal for lack of time is kept apart from a proven one and asked again with more time before a class is
-   given up for its drive in.
+   in with the arms like this?), each arm posture of a pose asked on its own. The best few poses of every class are
+   asked before any search; a class asks on, in rank order, while it has none that drives in (up to
+   ``DRIVE_GIVE_UP`` poses) and before each further round of searches (``DRIVE_CHECKS``). A refusal for lack of
+   time is kept apart from a proven one and asked again with more time before a class is given up for its drive in.
 3. Within a class the loading pose is picked by the goal: its posture must be on the same IK solutions
-   (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base. Pairs are
-   ranked: a straight drive in first, then both ends with room to the joint limits, more room at the goal, the
-   shorter drive, the nearer in joint space; with ``margins``, ends that keep the margins themselves come before
-   those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is
-   free: the listed poses are offered with every roll, and so is the class's grid of midpoints. Pairs that turn a
-   shoulder pan by more than ``PAN_SWING`` come after a class's other pairs, whatever else ranks them.
-   Before all of that, the authored goal posture (``goal_reference``, Rhino's, chosen with care) comes first:
-   class by class in the wanted order the pairs that end on it are searched, with ``AUTHORED_SHARE`` of each
-   class's time, and only when none gives a carry the classes get their turns with their other pairs, those to
-   the goal postures with more room for the insert and the retreat first (``goal_accept.room_at``). A class's
-   poses with a pair to it are asked about first. Among pairs that rank the same up to their room at the goal,
-   the bar's midpoint nearer the base comes first.
+   (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base. The roll
+   about the bar's axis is free: the listed poses are offered with every roll, and so is the class's grid of
+   midpoints. Pairs are ranked (``rank``), each key deciding only between pairs the keys before it tie: to the
+   authored goal posture (``goal_reference``, Rhino's), to a goal posture with more room for the insert and the
+   retreat (``goal_accept.room_at``), not turning a shoulder pan by more than ``PAN_SWING``, a straight drive in,
+   both ends with room to the joint limits, with ``margins`` ends that keep them themselves, more room at the goal
+   base, the bar's midpoint nearer the base, the shorter drive, the nearer in joint space. A class's poses are
+   asked about in the order of their best pair. The authored goal posture's pairs are searched first, class by
+   class in the wanted order, with ``AUTHORED_SHARE`` of each class's time; only when none gives a carry do the
+   classes get their turns with their other pairs.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?). An end refused on its own whole turns takes its goal posture out on any; from then on
@@ -121,9 +118,9 @@ DRIVE_RETRIES, DRIVE_RETRY_FACTOR = 2, 3.0
 #: searches go to that goal posture.
 POCKET_WALKS, POCKET_GAIN_M = 1500, 0.01
 #: A pair whose goal has a shoulder pan further than this from its loading posture, radians, comes after its class's
-#: other pairs, not refused: it may be a bar's only carry. The arms swing past each other on such a carry. Of the
-#: 29 carries of 261208_fixed_height the five whose pan swept over 150 deg had pairs over 147 deg; no other pair
-#: was over 103 deg.
+#: other pairs to as good a goal posture (``rank``), not refused: it may be a bar's only carry. The arms swing past
+#: each other on such a carry. Of the 29 carries of 261208_fixed_height the five whose pan swept over 150 deg had
+#: pairs over 147 deg; no other pair was over 103 deg.
 PAN_SWING = float(np.radians(135.0))
 #: A goal posture within this of the authored target joints, radians on the largest joint, whole turns aside, is the
 #: authored one.
@@ -557,40 +554,35 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             ``dense_check_step_deg`` (0.1 here unless given), ``sample_fn``, ...).
 
     Returns:
-        Tuple[Optional[List[np.ndarray]], Dict[str, Any]]: the path (None when no carry was found) and the info
-        of the search that made it, with ``carry_search``: ``goal`` (branch pairs, free postures, and how many of
-        those the follow-on check refused), ``classes``
-        (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
-        all free ones of a tier that has none), ``room_refused`` (those of them with less than ``ROOM_M`` room at
-        the goal), pairs, ``drive_in`` per pose asked about (``timed_out``
-        when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
-        (searches whose forked copy gave no answer), ``growths_cut`` (local growths of a goal tree not kept, as
-        their search's time limit cut them or was short), ``poses_not_asked`` (loading poses with pairs the drive in was
-        not asked about, for a class that gave no carry), ``seams`` (joins that failed where the trees met, by how
-        their joints differed there: ``same_joints``, ``whole_turns``, ``other_solution``),
-        ``goal_postures_refused`` and ``pairs_left_out`` (the goal
-        postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended before
-        every pair had its rounds: "the goal tree did not leave its pocket"), seconds and ``outcome``: ``carry`` or
-        a key of ``OUTCOMES``), ``picked_because``,
-        ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which ``drive_first_s`` before the searches and,
-        from a drive in that simulates the follower, ``drive_simulate_s`` and ``drive_trace_check_s``,
-        ``search_s``, ``follow_on_s``, ``reach_s`` (the travel-to-load checks, with ``reach_accept``),
-        ``post_process_s``, ``total_s``)
-        and ``start`` (the picked loading
-        posture; ``room_m``: its room at the goal, metres, at most ``ROOM_ENOUGH_M``; ``pan_travel_deg``: how far
-        the further shoulder pan is from it to its goal on the whole turns nearest; ``forward_reach_m``: how far
-        ahead of the base its bar's midpoint is), ``margins`` (None at
-        contact only, else ``plan_mm``, ``floor_mm``, and ``own_arm_mm``) and, for a carry planned with
-        margins, ``keeps``: these margins, ``clamps`` (the pairs closer at an end of the picked pair and what they keep,
-        ``ArmPlanMargins.clamped``), ``start_clamps`` (how many of them the loading posture has) and ``least_mm``
-        (per class of pairs the least distance along the path, measured every ``KEEPS_STEP_RAD``,
-        ``plan_margins.least_distances``; ``timings["margins_s"]``), and with
-        ``path_least_room``: where the path comes closest to a joint limit (``joint``, ``row``, ``value_deg``,
-        ``room_deg``, and ``near`` when under ``api.NEAR_LIMIT_WARN_RAD``; reported only).
-        Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class
-        got (``OUTCOMES``; ``carry_goals_refused``, ``carry_starts_refused``, ``carry_loading_not_reachable`` or
-        ``carry_post_failed`` when all found paths failed the same way), and ``carry_search["why"]`` says it class
-        by class.
+        Tuple[Optional[List[np.ndarray]], Dict[str, Any]]: the path (None when no carry was found) and the info of the
+        search that made it, with ``carry_search``: ``goal`` (branch pairs, free postures, and how many of those the
+        follow-on check refused), ``classes`` (per class, in the order tried: poses, ``start_postures`` (the free ones
+        on a goal posture's IK solutions; all free ones of a tier that has none), ``room_refused`` (those of them with
+        less than ``ROOM_M`` room at the goal), pairs, ``drive_in`` per pose asked about (``timed_out`` when refused for
+        lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung`` (searches whose
+        forked copy gave no answer), ``growths_cut`` (local growths of a goal tree not kept, as their search's time
+        limit cut them or was short), ``poses_not_asked`` (loading poses with pairs the drive in was not asked about,
+        for a class that gave no carry), ``seams`` (joins that failed where the trees met, by how their joints differed
+        there: ``same_joints``, ``whole_turns``, ``other_solution``), ``goal_postures_refused`` and ``pairs_left_out``
+        (the goal postures the follow-on check refused, and its pairs to them), ``stopped`` (why its searches ended
+        before every pair had its rounds: "the goal tree did not leave its pocket"), seconds and ``outcome``: ``carry``
+        or a key of ``OUTCOMES``), ``picked_because``, ``timings`` (seconds: ``enumerate_s``, ``drive_in_s``, of which
+        ``drive_first_s`` before the searches and, from a drive in that simulates the follower, ``drive_simulate_s`` and
+        ``drive_trace_check_s``, ``search_s``, ``follow_on_s``, ``reach_s`` (the travel-to-load checks, with
+        ``reach_accept``), ``post_process_s``, ``total_s``) and ``start`` (the picked loading posture; ``room_m``: its
+        room at the goal, metres, at most ``ROOM_ENOUGH_M``; ``pan_travel_deg``: how far the further shoulder pan is
+        from it to its goal on the whole turns nearest; ``forward_reach_m``: how far ahead of the base its bar's
+        midpoint is), ``margins`` (None at contact only, else ``plan_mm``, ``floor_mm``, and ``own_arm_mm``) and, for a
+        carry planned with margins, ``keeps``: these margins, ``clamps`` (the pairs closer at an end of the picked pair
+        and what they keep, ``ArmPlanMargins.clamped``), ``start_clamps`` (how many of them the loading posture has) and
+        ``least_mm`` (per class of pairs the least distance along the path, measured every ``KEEPS_STEP_RAD``,
+        ``plan_margins.least_distances``; ``timings["margins_s"]``), and with ``path_least_room``: where the path comes
+        closest to a joint limit (``joint``, ``row``, ``value_deg``, ``room_deg``, and ``near`` when under
+        ``api.NEAR_LIMIT_WARN_RAD``; reported only).
+        Without a path, ``failure_reason`` is ``carry_goal_unholdable`` or says how far the best class got
+        (``OUTCOMES``; ``carry_goals_refused``, ``carry_starts_refused``, ``carry_loading_not_reachable`` or
+        ``carry_post_failed`` when all found paths failed the same way), and ``carry_search["why"]`` says it class by
+        class.
     """
     wall = perf_counter()
     search_options.setdefault("dense_check_step_deg", 0.1)
@@ -766,9 +758,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
 
     def add_tier(name: str) -> None:
         """Rule 3 for a class's next tier of loading poses: the pairs on a goal posture's IK solutions whose loading
-        posture leaves ``ROOM_M`` at the goal base, pose by pose, waiting for the drive in: poses with a pair that
-        does not swing a shoulder pan (``PAN_SWING``) first, then those with room to the
-        joint limits, then more room at the goal, then the nearest the goal."""
+        posture leaves ``ROOM_M`` at the goal base, pose by pose, waiting for the drive in in the order of their best
+        pair (``rank``)."""
         cls, phase = classes[name], perf_counter()
         tier, poses = cls["tiers"].pop(0)
         starts = start_postures(tools, world_from_robot, poses, counters, pairable)
@@ -801,7 +792,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 pair["short"] = bool(pair["start"]["clamps"]) + bool(goals_clamps[pair["goal_posture"]])
             # A pair that ends on the authored goal posture comes before all others.
             pair["authored"] = pair["goal_posture"] == authored
-            # A pair that swings a shoulder pan most of a half turn comes after the class's others.
+            # A pair that swings a shoulder pan most of a half turn comes after the others to as good a goal posture.
             pair["swings"] = pair["pan_travel"] > PAN_SWING
             # The bar nearer the base first, by its midpoint's forward reach in whole centimetres: far out in
             # front the robot is close to tipping, and the base turns faster than commanded.
@@ -826,7 +817,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         swinging = sum(1 for pair in pairs if pair["swings"])
         if swinging:
             log(f"[carry] {name}, {tier}: {swinging} of {len(pairs)} pair(s) turn a shoulder pan by more than "
-                f"{np.degrees(PAN_SWING):.0f} deg, they come last")
+                f"{np.degrees(PAN_SWING):.0f} deg, they come after the others to as good a goal posture")
         if margins and starts:
             tight = sum(1 for start in starts if start["clamps"])
             most = ", ".join(f"{count}x {what}"

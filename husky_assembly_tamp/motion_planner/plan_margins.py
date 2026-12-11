@@ -1,21 +1,18 @@
 """The monitor's arm plan margins: how far a planned held path keeps from each pair of parts.
 
-The numbers and the clamp rule are the monitor's (teleop ``shared/planner/plan_margins.ARM_PLAN_MARGINS`` and
-``RESOLUTION``, ``shared/assembly_planning/tamp_route.HELD_PLAN_MARGINS``, ``OWN_ARM_MARGIN`` and
-``Route.held_margins``), so a carry planned ahead keeps what the live held transfer keeps:
+The numbers and the clamp rule are the monitor's (teleop ``shared/planner/plan_margins``: ``ARM_PLAN_MARGINS``,
+``OWN_ARM_MARGIN`` and ``RESOLUTION``), so a carry planned ahead keeps what the live held transfer keeps, and a
+free move checked here (the travel to load) what the monitor's arm planner keeps:
 
 - every pair keeps ``PLAN_MARGIN``, the robot's own parts against each other too;
 - a pair with the floor keeps ``FLOOR_MARGIN``;
-- a tool against the links of its own arm keeps ``OWN_ARM_MARGIN`` only: the bar's pose sets the wrists, and a
-  wrist link sits a millimetre or two from its tool in many held postures;
-- a tool against the wrist_1 link of its own arm keeps ``WRIST_1_MARGIN`` (tamp's own rule, not yet teleop's): a
-  carry then ends with wrist_3 on the side the arms' way home can leave;
-- at a loading posture a tool keeps ``LOADING_WRIST_1_ROOM`` from that link (tamp's own rule too), so the monitor's
-  travel to load can reach the posture;
+- a tool against the links of the arm it is mounted on keeps ``OWN_ARM_MARGIN`` only: their relative pose is set by
+  that one arm's joints alone (no base pose, measurement, calibration or scene in it), so a small margin is enough,
+  and the monitor's free arm plans keep the same;
 - a pair that is closer at the path's start or goal keeps a little less than it has at the nearer one, rounded down
   to ``RESOLUTION`` (a clamp); 0 is contact only.
 
-! Change a number or the rule here and in teleop together.
+! Change a number or the rule here and in teleop together: teleop's ``test_plan_margins.py`` fails when they differ.
 
 Parts are named as the core's ``SearchCheck`` names them in a planner's world (``sampling._PlacedWorld``): the
 robot's links ``robot/<link>``, tools and bodies by their names in the cell.
@@ -31,20 +28,8 @@ from husky_assembly_tamp.motion_planner.floor import FLOOR
 PLAN_MARGIN = 0.01
 #: What a pair with the floor keeps, metres (teleop ``clearance.FLOOR_PLAN_DISTANCE``).
 FLOOR_MARGIN = 0.05
-#: What a tool keeps from the links of its own arm, metres (teleop ``tamp_route.OWN_ARM_MARGIN``).
+#: What a tool keeps from the links of its own arm, metres (teleop ``plan_margins.OWN_ARM_MARGIN``).
 OWN_ARM_MARGIN = 0.0005
-#: What a tool keeps from the wrist_1 link of its own arm, metres. On each arm wrist_3 has a band about 70 deg wide
-#: in which the tool passes wrist_1 at 0.9 mm (left) or 1.1 mm (right) at best, whatever wrist_2 is: a path keeping
-#: 1.5 mm, the next step of ``RESOLUTION`` above that, cannot turn wrist_3 through the band. The monitor's way home
-#: cannot either: it keeps teleop's ``ARM_PLAN_MARGINS`` (``clearance.PLAN_DISTANCE``, 1 cm), clamped to 1.5 mm for
-#: this pair where a carry had ended 1.6 to 2 mm past the band, and then has no path.
-WRIST_1_MARGIN = 0.0015
-#: What a tool keeps from the wrist_1 link of its own arm at a loading posture, metres: the monitor's travel to load
-#: keeps ``PLAN_MARGIN`` for this pair unless the posture clamps it, and closer than this wrist_3 can sit behind the
-#: band, where no path of the travel reaches it (B168: 1.5 mm, no path; 30 mm on the near side, a path in 11 s).
-LOADING_WRIST_1_ROOM = PLAN_MARGIN
-#: The link's name ends with this.
-WRIST_1_LINK = "wrist_1_link"
 #: How finely a clamp rounds down the margin of a pair closer than usual at an end, metres (teleop
 #: ``plan_margins.RESOLUTION``).
 RESOLUTION = 0.0005
@@ -72,8 +57,7 @@ class ArmPlanMargins:
     Attributes:
         parts (List[str]): every part a check of the world can name: the robot's links, the shown tools and bodies.
         floor (List[str]): the parts that are floor.
-        own_arm (Dict[Pair, float]): each tool against each link of its own arm -> ``OWN_ARM_MARGIN``, against
-            its wrist_1 link ``WRIST_1_MARGIN``.
+        own_arm (Dict[Pair, float]): each tool against each link of its own arm -> ``OWN_ARM_MARGIN``.
     """
 
     def __init__(self, world: Any, joint_names: Sequence[str], floor: Callable[[str], bool] = is_floor) -> None:
@@ -95,7 +79,7 @@ class ArmPlanMargins:
         # * A tool's own arm: the links named as its flange up to the last underscore ("left_ur_arm_").
         arms = {name: f"{robot}/{world.cell.get_end_effector_link_name(tool.attached_to_group).rsplit('_', 1)[0]}_"
                 for name, tool in state.tool_states.items() if tool.attached_to_group is not None}
-        self.own_arm = {frozenset((tool, part)): WRIST_1_MARGIN if part.endswith(WRIST_1_LINK) else OWN_ARM_MARGIN
+        self.own_arm = {frozenset((tool, part)): OWN_ARM_MARGIN
                         for tool, arm in arms.items() for part in self.parts if part.startswith(arm)}
         self._measure = None
 
@@ -141,14 +125,6 @@ class ArmPlanMargins:
                                "own_arm": pair in self.own_arm})
         clamps.sort(key=lambda clamp: (clamp["kept_mm"], clamp["pair"]))
         return {"margin": PLAN_MARGIN, "pair_margins": pair_margins}, clamps
-
-    def wrist_1_room(self, near: Mapping[Pair, float]) -> Tuple[float, str]:
-        """How close a tool is to the wrist_1 link of its own arm among the pairs ``near`` (:meth:`distances` of a
-        posture), metres, and that tool; ``(inf, "")`` when none is within the reach measured, ``PLAN_MARGIN``."""
-        return min(((distance, next(part for part in pair if not part.endswith(WRIST_1_LINK)))
-                    for pair, distance in near.items()
-                    if pair in self.own_arm and any(part.endswith(WRIST_1_LINK) for part in pair)),
-                   default=(math.inf, ""))
 
     def pair_class(self, first: str, second: str) -> str:
         """The class of a pair, one of ``PAIR_CLASSES``: ``self`` (the robot's links and tools against each other),

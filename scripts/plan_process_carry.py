@@ -82,6 +82,7 @@ from husky_assembly_tamp.base_planner.support import BASE_PLAN_DISTANCE, LEAD  #
 from husky_assembly_tamp.benchmark.drive_in import DriveIn  # noqa: E402
 from husky_assembly_tamp.benchmark.follow_on import FollowOn  # noqa: E402
 from husky_assembly_tamp.benchmark.plot_motion import plot_planned_motion  # noqa: E402
+from husky_assembly_tamp.benchmark.travel_to_load import TravelToLoad  # noqa: E402
 from husky_assembly_tamp.benchmark.saved_carry import carry_from_plan, carry_path, read_carry, write_carry  # noqa: E402
 from husky_assembly_tamp.benchmark.process_export import (  # noqa: E402
     carry_movement,
@@ -583,6 +584,18 @@ def plan_carry(args) -> int:
             print(f"[plan] ! drive ins are NOT checked as followed, as planned only: {drive.not_followed}")
     elif args.cdfm_backend == "prm" or args.starts_file:
         print("[plan] ! loading postures are NOT checked for the drive in (no --station, or --no-drive-in)")
+    # * The arms travel to the loading posture empty, from home: keep only a carry whose loading posture they reach.
+    travel = None
+    if args.cdfm_backend == "birrt" and args.starts_file and args.margins and not args.no_travel_check:
+        station = None if args.station is None else [args.station[0], args.station[1],
+                                                     float(np.radians(args.station[2]))]
+        travel = TravelToLoad(process, args.bar, names, station, base=base, time_limit=args.travel_time_limit,
+                              tries=args.travel_tries, seed=args.seed or 0, log=print)
+        print(f"[plan] a found carry's loading posture must be reached from home by the empty arms, planned with "
+              f"the arm plan margins at {'the station' if station else 'the carry base'} "
+              f"({args.travel_tries} tries of {args.travel_time_limit:.0f} s)")
+    elif args.cdfm_backend == "birrt" and args.starts_file:
+        print("[plan] ! the arms' travel to the loading posture is NOT checked (--no-margins or --no-travel-check)")
     authored = goal_joints(movement, robot, names)
     if prm_options and goal_frames is not None:
         # * The same arm posture a whole turn apart may or may not let the insert stay inside the joint limits: the
@@ -604,7 +617,7 @@ def plan_carry(args) -> int:
             confs, info = plan_birrt_carry(
                 planner, state, active_bar_id=action.bar, goal_ee_frames=goal_frames,
                 loading_poses=loading_poses_for(args), home_conf=[float(home[name]) for name in names],
-                goal_accept=follow, start_accept=drive, max_time=args.max_time,
+                goal_accept=follow, start_accept=drive, reach_accept=travel, max_time=args.max_time,
                 pair_times=[float(t) for t in args.pair_times.split(",")], random_seed=args.seed,
                 class_order=class_order_for(args), grid_step_m=args.prm_walk_grid_step,
                 position_res=args.cdfm_position_res, rotation_res=args.cdfm_rotation_res,
@@ -614,12 +627,23 @@ def plan_carry(args) -> int:
             confs, info = plan_search_or_roadmap(planner, state, args, action, goal_conf, goal_frames, seed,
                                                  prm_options, follow, drive)
         plan_s = time.time() - plan_t0
+        if travel is not None and info is not None:
+            # From the search's record: a check asked in a forked search leaves nothing in this process's `travel`.
+            searched = info.get("carry_search") or {}
+            info["travel_to_load"] = {"time_limit": travel.time_limit, "tries": travel.tries,
+                                      "seconds": (searched.get("timings") or {}).get("reach_s", 0.0),
+                                      "refused": searched.get("reach_rejected", [])}
         summary = save_plan_info(
             plan_info_path(solved), movement.id, args.cdfm_backend, plan_s, confs, info, args.base_shift, args.goal,
             follow_on_summary(follow, names, confs, info, authored),
             drive.summary(confs[0] if confs is not None else None) if drive is not None else None, seed_file)
         if follow is not None:
             follow.close()
+        if travel is not None:
+            checked = (info or {}).get("travel_to_load") or {"seconds": 0.0, "refused": []}
+            print(f"[plan] travel to load: checked in {checked['seconds']:.0f} s, {len(checked['refused'])} loading "
+                  f"posture(s) refused")
+            travel.close()
         if drive is not None:
             checks = drive.follow
             print(f"[plan] drive in: followed {str(drive.followed).lower()}"
@@ -787,6 +811,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="the operator's station, the base pose in the process's world frame: the roadmap "
                              "backend then starts only from loading postures the base can drive in with from there")
     parser.add_argument("--no-drive-in", action="store_true", help="do not check the drive in from the station")
+    parser.add_argument("--no-travel-check", action="store_true",
+                        help="with --starts-file: do not check that the empty arms can travel from home to a found "
+                             "carry's loading posture")
+    parser.add_argument("--travel-time-limit", type=float, default=30.0,
+                        help="seconds one try of the travel-to-load check gets")
+    parser.add_argument("--travel-tries", type=int, default=2, help="tries of the travel-to-load check per posture")
     parser.add_argument("--drive-time-limit", type=float, default=10.0,
                         help="time limit of one base search of the drive-in check, seconds: its first direction "
                              "gets this less 3 s, the second 2 s more")

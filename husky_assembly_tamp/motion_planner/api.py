@@ -1038,12 +1038,20 @@ def plan_free_dual_arm(
     debug: bool = False,
     draw_fn=None,
     abort: Optional[threading.Event] = None,
+    search_margins: Optional[Any] = None,
+    verify_step: Optional[float] = None,
+    sample_fn=None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """12-DOF joint-space BiRRT between ``start_state`` and ``goal_conf``.
 
     Uses ``planner.check_collision`` as the collision predicate — obstacles,
     attached tools, attached rigid bodies, and the ACM all come from the
     cell state. ``pybullet_planning.solve_motion_plan`` runs the BiRRT.
+
+    With ``search_margins`` (``sampling.SearchMargins``, e.g. ``plan_margins.arm_plan_margins``) the fast check
+    is used instead and a pair closer than its margin collides too. With ``verify_step`` (radians) a found path
+    is checked again at joint steps of at most that between its rows, and fails with ``path_fails_fine_check``.
+    ``sample_fn`` (optional) draws the search's samples in place of uniform ones over the joint limits.
 
     ``draw_fn`` (optional) is forwarded to ``solve_motion_plan`` for live
     search-tree visualization; see pybullet_planning's ``rrt_connect`` for its
@@ -1067,9 +1075,11 @@ def plan_free_dual_arm(
     arm_joints = pp.joints_from_names(robot_puid, joint_names_12)
 
     planner.set_robot_cell_state(start_state)
-    collision_fn = stopping(_build_cfab_collision_fn(planner, start_state, joint_names_12), abort)
+    check = (_build_cfab_collision_fn(planner, start_state, joint_names_12) if search_margins is None
+             else _search_collision_fn(planner, start_state, joint_names_12, search_margins))
+    collision_fn = stopping(check, abort)
     resolutions = np.ones(12) * float(joint_resolution)
-    sample_fn = pp.get_sample_fn(robot_puid, arm_joints)
+    sample_fn = sample_fn or pp.get_sample_fn(robot_puid, arm_joints)
     distance_fn = pp.get_distance_fn(robot_puid, arm_joints)
     extend_fn = pp.get_extend_fn(robot_puid, arm_joints, resolutions=resolutions)
 
@@ -1077,6 +1087,7 @@ def plan_free_dual_arm(
         "max_time": float(max_time),
         "max_iterations": int(max_iterations),
         "joint_resolution": float(joint_resolution),
+        "search_margins": search_margins is not None,
     }
 
     raw_path = None
@@ -1104,7 +1115,14 @@ def plan_free_dual_arm(
     if raw_path is None:
         info["failure_reason"] = "birrt_failed"
         return None, info
-    return [np.asarray(q, dtype=float) for q in raw_path], info
+    path = [np.asarray(q, dtype=float) for q in raw_path]
+    if verify_step:
+        for first, second in zip(path, path[1:]):
+            steps = max(1, int(np.ceil(np.abs(second - first).max() / float(verify_step))))
+            if any(collision_fn(first + (second - first) * step / steps) for step in range(1, steps)):
+                info["failure_reason"] = "path_fails_fine_check"
+                return None, info
+    return path, info
 
 
 #: A step after the search may move the path's last joints this far (radians): solver noise, far under one step.

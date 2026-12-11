@@ -1133,6 +1133,16 @@ def test_the_steps_after_a_path_that_fail_it_do_not_take_from_the_classs_search_
     assert info["carry_search"]["timings"]["post_process_s"] == pytest.approx(10.0)
 
 
+def test_the_travel_to_load_does_not_take_from_the_classs_search_time(monkeypatch):
+    carry = Carry(monkeypatch)
+    carry.connects, carry.unreachable = {"a": 3.0, "b": 2.0}, {"a"}
+    confs, info = carry.plan(max_time=5.0)
+    # "a": 1 s of search and 2 s for its end, then 7 s of travel that refuses it; "b" still has the 2 s that are left.
+    assert confs is not None and carry.searched == [("a", 3.0), ("b", 2.0)]
+    assert info["carry_search"]["start"]["label"] == "b"
+    assert info["carry_search"]["timings"]["reach_s"] == pytest.approx(14.0)
+
+
 @pytest.mark.parametrize("setup, reason, words", [
     (dict(goals=[]), "carry_goal_unholdable", "all 4 posture(s) at the goal pose collide"),
     (dict(goals=[], branch_pairs=0), "carry_goal_unholdable", "out of an arm's reach"),

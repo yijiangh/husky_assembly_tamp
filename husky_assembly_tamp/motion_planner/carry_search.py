@@ -528,8 +528,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
             whose two ends were taken, once per posture: "" when the arms' travel to it plans (``TravelToLoad``),
             or why not. A refusal takes the posture's pairs out and the search goes on.
         max_time (float): the time for the searches, seconds, shared evenly by the classes still to try. Listing
-            postures, the drive-in checks (per class at most its share again once its turn has come) and the
-            steps after an accepted path come on top.
+            postures, the drive-in checks (per class at most its share again once its turn has come), the travel
+            to a found path's loading posture and the steps after an accepted path come on top.
         pair_times (Sequence[float]): the time limit of one search, round by round, seconds; round by round the
             best ``PAIRS_PER_ROUND`` pairs are searched. Pairs of loading poses asked about later get the first.
         class_order (Optional[Sequence[str]]): the classes of loading poses, most wanted first; a class left out
@@ -898,7 +898,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 marks["refused"] = "start" if why_not else ""
             if not why_not:
                 # Only now, for a path both ends of which are taken: the arms' travel to its loading posture.
+                reach_began = perf_counter()
                 why_not = reach_verdict(path[0])
+                marks["reach_s"] = perf_counter() - reach_began
                 marks["refused"] = "reach" if why_not else ""
             marks["asked"] = perf_counter()
             return why_not
@@ -1145,8 +1147,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                         tried["hung"] += 1
                         continue
                     confs, found, marks = result
-                    # The steps after a found path come on top of the class's search time, also when they fail it.
-                    took_all += took - marks["post_s"]
+                    # The travel to a found path's loading posture and the steps after it come on top of the class's
+                    # search time, also when they fail it.
+                    took_all += took - marks["post_s"] - marks.get("reach_s", 0.0)
                     if pair.get("dropped") or not follows(pair):  # by a result before it: as if not searched
                         continue
                     tree = grown.get(pair["goal_posture"], {}).get("tree")

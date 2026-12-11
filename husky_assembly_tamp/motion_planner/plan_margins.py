@@ -10,6 +10,8 @@ The numbers and the clamp rule are the monitor's (teleop ``shared/planner/plan_m
   wrist link sits a millimetre or two from its tool in many held postures;
 - a tool against the wrist_1 link of its own arm keeps ``WRIST_1_MARGIN`` (tamp's own rule, not yet teleop's): a
   carry then ends with wrist_3 on the side the arms' way home can leave;
+- at a loading posture a tool keeps ``LOADING_WRIST_1_ROOM`` from that link (tamp's own rule too), so the monitor's
+  travel to load can reach the posture;
 - a pair that is closer at the path's start or goal keeps a little less than it has at the nearer one, rounded down
   to ``RESOLUTION`` (a clamp); 0 is contact only.
 
@@ -37,6 +39,10 @@ OWN_ARM_MARGIN = 0.0005
 #: cannot either: it keeps teleop's ``ARM_PLAN_MARGINS`` (``clearance.PLAN_DISTANCE``, 1 cm), clamped to 1.5 mm for
 #: this pair where a carry had ended 1.6 to 2 mm past the band, and then has no path.
 WRIST_1_MARGIN = 0.0015
+#: What a tool keeps from the wrist_1 link of its own arm at a loading posture, metres: the monitor's travel to load
+#: keeps ``PLAN_MARGIN`` for this pair unless the posture clamps it, and closer than this wrist_3 can sit behind the
+#: band, where no path of the travel reaches it (B168: 1.5 mm, no path; 30 mm on the near side, a path in 11 s).
+LOADING_WRIST_1_ROOM = PLAN_MARGIN
 #: The link's name ends with this.
 WRIST_1_LINK = "wrist_1_link"
 #: How finely a clamp rounds down the margin of a pair closer than usual at an end, metres (teleop
@@ -135,6 +141,14 @@ class ArmPlanMargins:
                                "own_arm": pair in self.own_arm})
         clamps.sort(key=lambda clamp: (clamp["kept_mm"], clamp["pair"]))
         return {"margin": PLAN_MARGIN, "pair_margins": pair_margins}, clamps
+
+    def wrist_1_room(self, near: Mapping[Pair, float]) -> Tuple[float, str]:
+        """How close a tool is to the wrist_1 link of its own arm among the pairs ``near`` (:meth:`distances` of a
+        posture), metres, and that tool; ``(inf, "")`` when none is within the reach measured, ``PLAN_MARGIN``."""
+        return min(((distance, next(part for part in pair if not part.endswith(WRIST_1_LINK)))
+                    for pair, distance in near.items()
+                    if pair in self.own_arm and any(part.endswith(WRIST_1_LINK) for part in pair)),
+                   default=(math.inf, ""))
 
     def pair_class(self, first: str, second: str) -> str:
         """The class of a pair, one of ``PAIR_CLASSES``: ``self`` (the robot's links and tools against each other),

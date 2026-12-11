@@ -10,7 +10,8 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    A refusal for lack of time is kept apart from a proven one and asked again with more time before a class is
    given up for its drive in.
 3. Within a class the loading pose is picked by the goal: its posture must be on the same IK solutions
-   (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base. Pairs are
+   (``ik_labels``) as a collision-free posture at the goal pose, and leave ``ROOM_M`` at the goal base; with ``margins``
+   its tools keep ``LOADING_WRIST_1_ROOM`` from their own wrist_1 too, for the travel to load. Pairs are
    ranked: a straight drive in first, then both ends with room to the joint limits, more room at the goal, the
    shorter drive, the nearer in joint space; with ``margins``, ends that keep the margins themselves come before
    those with a pair closer than its margin, after the room to the joint limits. The roll about the bar's axis is
@@ -80,6 +81,7 @@ from husky_assembly_tamp.motion_planner.holding_prm.sampling import (
 )
 from husky_assembly_tamp.motion_planner.plan_margins import (
     FLOOR_MARGIN,
+    LOADING_WRIST_1_ROOM,
     OWN_ARM_MARGIN,
     WRIST_1_MARGIN,
     PLAN_MARGIN,
@@ -148,7 +150,8 @@ CHILD_ALLOWANCE_S = 300.0
 KEEPS_STEP_RAD = 0.005
 #: What became of a class, from least to most progress; the furthest any class got is the plan's failure.
 OUTCOMES = {"no_loading_posture": "carry_no_loading_posture", "no_goal_match": "carry_no_start_on_goal_solutions",
-            "no_room": "carry_no_room_at_goal", "goals_refused": "carry_goals_refused",
+            "no_room": "carry_no_room_at_goal", "no_reach": "carry_loading_behind_wrist_band",
+            "goals_refused": "carry_goals_refused",
             "no_drive_in": "carry_starts_refused", "no_route": "carry_no_route", "refused": "carry_ends_refused"}
 
 
@@ -556,7 +559,8 @@ def plan_carry(planner, start_state, *, active_bar_id: str, goal_ee_frames: Dict
         those the follow-on check refused), ``classes``
         (per class, in the order tried: poses, ``start_postures`` (the free ones on a goal posture's IK solutions;
         all free ones of a tier that has none), ``room_refused`` (those of them with less than ``ROOM_M`` room at
-        the goal), pairs, ``drive_in`` per pose asked about (``timed_out``
+        the goal), ``reach_refused`` (with margins, those of the rest with a tool less than ``LOADING_WRIST_1_ROOM``
+        from its own wrist_1), pairs, ``drive_in`` per pose asked about (``timed_out``
         when refused for lack of time, ``asked_again`` when asked twice), searches, paths found, refusals, ``hung``
         (searches whose forked copy gave no answer), ``growths_cut`` (local growths of a goal tree not kept, as
         their search's time limit cut them or was short), ``poses_not_asked`` (loading poses with pairs the drive in was
@@ -742,9 +746,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     for carries in wanted:
         tiers = [("listed", with_rolls(loading_poses)), ("grid", grid_poses(grid_step_m) if grid_step_m > 0 else [])]
         tiers = [(tier, [pose for pose in poses if pose["carry"] in carries]) for tier, poses in tiers]
-        tried = {"poses": 0, "start_postures": 0, "room_refused": 0, "pairs": 0, "drive_in": [], "drive_passed": 0,
-                 "searches": 0, "routes_found": 0, "goals_rejected": [], "starts_rejected": [], "post_failed": [],
-                 "seconds": 0.0, "timed_out": False, "hung": 0, "growths_cut": 0, "goal_postures_refused": [],
+        tried = {"poses": 0, "start_postures": 0, "room_refused": 0, "reach_refused": 0, "pairs": 0, "drive_in": [],
+                 "drive_passed": 0, "searches": 0, "routes_found": 0, "goals_rejected": [], "starts_rejected": [],
+                 "post_failed": [], "seconds": 0.0, "timed_out": False, "hung": 0, "growths_cut": 0, "goal_postures_refused": [],
                  "pairs_left_out": 0, "stopped": "", "seams": {}, "poses_not_asked": 0, "outcome": None}
         record["classes"]["/".join(carries)] = tried
         # waiting: per loading pose not asked about yet, its pairs, best pose first; late: those refused for lack
@@ -770,11 +774,16 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
                 near[" - ".join(pair)] = near.get(" - ".join(pair), 0) + 1
         close = sum(near.values())
         starts = [start for start in starts if start["room_m"] >= ROOM_M]
+        # A loading posture with a tool close to its own wrist_1 is not offered: the travel to load may not reach it.
+        for start in starts if margins else ():
+            start["near"] = rules.distances(start["conf"])
+        reachable = [start for start in starts
+                     if not margins or rules.wrist_1_room(start["near"])[0] >= LOADING_WRIST_1_ROOM]
+        behind, starts = len(starts) - len(reachable), reachable
         pairs = pair_up(starts, goals, model.limits)
         by_pose: Dict[Tuple[int, Tuple[int, ...]], List[Dict[str, Any]]] = {}
         closer: Dict[str, int] = {}
         for start in starts if margins else ():
-            start["near"] = rules.distances(start["conf"])
             start["clamps"] = rules.clamped(start["near"])[1]
             for clamp in start["clamps"]:
                 closer[" - ".join(clamp["pair"])] = closer.get(" - ".join(clamp["pair"]), 0) + 1
@@ -802,14 +811,15 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
         cls["every"] += pairs
         cls["waiting"] = sorted(cls["waiting"] + list(by_pose.values()), key=waits)
         for key, more in (("poses", len(poses)), ("start_postures", free), ("room_refused", close),
-                          ("pairs", len(pairs))):
+                          ("reach_refused", behind), ("pairs", len(pairs))):
             cls["tried"][key] += more
         timings["enumerate_s"] += perf_counter() - phase
         nearest = ", ".join(f"{count}x {what}" for what, count in sorted(near.items(), key=lambda item: -item[1])[:3])
-        log(f"[carry] {name}, {tier}: {len(poses)} loading pose(s), {len(starts) + close} free posture(s) on a goal "
-            f"posture's IK solutions{'' if starts or close else f' ({free} free on others)'}"
+        log(f"[carry] {name}, {tier}: {len(poses)} loading pose(s), {len(starts) + close + behind} free posture(s) "
+            f"on a goal posture's IK solutions{'' if starts or close or behind else f' ({free} free on others)'}"
             + (f", {close} of them with less than {100 * ROOM_M:.0f} cm room at the goal (nearest: {nearest})"
                if close else "")
+            + (f", {behind} of them with {_reach_text()}" if behind else "")
             + f", {len(pairs)} pair(s), from {len(by_pose)} posture(s)")
         swinging = sum(1 for pair in pairs if pair["swings"])
         if swinging:
@@ -1199,6 +1209,7 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             tried["stopped"] = "the goal tree did not leave its pocket"
         tried["poses_not_asked"] = len(classes[name]["waiting"])
         tried["outcome"] = ("no_loading_posture" if not tried["start_postures"] else
+                            "no_reach" if not tried["pairs"] and tried["reach_refused"] else
                             "no_room" if not tried["pairs"] and tried["room_refused"] else
                             "no_goal_match" if not tried["pairs"] else
                             "goals_refused" if tried["pairs_left_out"] == tried["pairs"] and not tried["searches"]
@@ -1214,6 +1225,12 @@ def _margins_text() -> str:
     """The margins in words."""
     return (f"{1e3 * PLAN_MARGIN:g} mm from everything, {1e3 * FLOOR_MARGIN:g} mm from the floor, a tool "
             f"{1e3 * OWN_ARM_MARGIN:g} mm from its own arm, {1e3 * WRIST_1_MARGIN:g} mm from its wrist_1")
+
+
+def _reach_text() -> str:
+    """Why a loading posture is refused for the travel to load, in words."""
+    return (f"a tool less than {1e3 * LOADING_WRIST_1_ROOM:g} mm from its own wrist_1 (the travel to load may not "
+            f"reach them)")
 
 
 def _clamps_text(clamps: Sequence[Dict[str, Any]], most: int = 4) -> str:
@@ -1240,11 +1257,14 @@ def class_text(tried: Dict[str, Any]) -> str:
     close = tried.get("room_refused", 0)
     room = (f"; {close} loading posture(s) refused for less than {100 * ROOM_M:.0f} cm room at the goal"
             if close and tried["outcome"] not in ("no_loading_posture", "no_room") else "")
-    return _class_text(tried) + room
+    behind = tried.get("reach_refused", 0)
+    reach = (f"; {behind} loading posture(s) refused with {_reach_text()}"
+             if behind and tried["outcome"] not in ("no_loading_posture", "no_reach") else "")
+    return _class_text(tried) + room + reach
 
 
 def _class_text(tried: Dict[str, Any]) -> str:
-    """:func:`class_text` without the postures refused for room."""
+    """:func:`class_text` without the postures refused for room or for the travel to load."""
     def reasons(entries) -> str:
         return "; ".join(sorted({str(entry["reason"])[:120] for entry in entries}))
 
@@ -1256,6 +1276,8 @@ def _class_text(tried: Dict[str, Any]) -> str:
     if outcome == "no_room":
         return (f"all {tried['room_refused']} loading posture(s) on a goal posture's IK solutions have less than "
                 f"{100 * ROOM_M:.0f} cm room at the goal")
+    if outcome == "no_reach":
+        return (f"all {tried['reach_refused']} loading posture(s) with room at the goal have {_reach_text()}")
     if outcome == "goals_refused":
         return (f"its {tried['pairs']} pair(s) all end on goal postures the follow-on check refused, each on the "
                 f"whole turns asked "

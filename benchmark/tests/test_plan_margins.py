@@ -63,6 +63,19 @@ def test_a_tool_keeps_more_from_its_own_wrist_1_than_it_has_in_the_band_where_it
     assert rules.usual(TOOL_L, WRIST_R) == 0.01 and rules.pair_class(TOOL_L, WRIST_L) == "tool_own_arm"
 
 
+def test_at_a_loading_posture_a_tool_keeps_the_plan_margin_from_its_own_wrist_1():
+    """B168's saved loading posture: right tool 1.53 mm from its wrist_1, left 24.6 mm (not measured: over 1 cm),
+    and no path of the travel to load; the posture found instead keeps 29.9 mm."""
+    assert plan_margins.LOADING_WRIST_1_ROOM == plan_margins.PLAN_MARGIN
+    saved = {(TOOL_R, WRIST_R): 0.00153, (TOOL_R, "robot/right_ur_arm_forearm_link"): 0.0058,
+             (TOOL_L, WRIST_3_L): 0.001, (TOOL_L, WRIST_R): 0.0005}
+    rules = ArmPlanMargins(world(lambda conf: saved if conf == "saved" else {(TOOL_L, WRIST_3_L): 0.001}), ["j"])
+    room, tool = rules.wrist_1_room(rules.distances("saved"))
+    assert room == pytest.approx(0.00153) and room < plan_margins.LOADING_WRIST_1_ROOM and tool == TOOL_R
+    # Only a tool against the wrist_1 of its own arm counts; with none within the centimetre measured, all the room.
+    assert rules.wrist_1_room(rules.distances("new")) == (float("inf"), "")
+
+
 def test_a_pair_keeps_one_centimetre_the_floor_five_and_a_tool_half_a_millimetre_from_its_own_arm():
     rules = ArmPlanMargins(world(lambda conf: {}), ["j"])
     assert rules.usual(WRIST_L, WRIST_R) == rules.usual(BAR, BUILT) == rules.usual(BAR, WRIST_R) == 0.01

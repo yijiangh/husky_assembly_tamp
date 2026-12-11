@@ -222,6 +222,70 @@ def test_the_follower_simulated_drives_a_free_turn_at_three_xicrs_and_gives_up_f
     assert f"with xICR {cindy['xICR'] - 0.3:+.3f} m at (" in refused.reason
 
 
+def test_with_a_follower_model_the_search_checks_its_moves_as_driven_at_both_ends_of_the_xicr_range(
+        monkeypatch, world, model):
+    """As the monitor: a move that turns is checked where the follower drives it with the true xICR at either end
+    of the range; without a follower model no move is."""
+    pytest.importorskip("crl_husky.pure_pursuit", reason="needs crl_husky")
+    asked = set()
+    driven = lattice.driven
+    monkeypatch.setattr(lattice, "driven", lambda poses, x_icr, *rest: asked.add(round(x_icr, 4)) or driven(
+        poses, x_icr, *rest))
+    _follower_off_by(monkeypatch, 0.0)
+    world.sync(_scene(model, [POST], bar=True))
+    found = plan_drive(world, ROBOT, START, GOAL, time_limit=LIMIT, follower=FOLLOWER, x_icr_spread=0.03)
+    assert found.path is not None, found.reason
+    assert asked == {-0.0471, 0.0129}
+    asked.clear()
+    assert plan_drive(world, ROBOT, START, GOAL, time_limit=LIMIT).path is not None and asked == set()
+
+
+def test_a_path_refused_as_followed_is_searched_again_with_a_longer_drive_in_then_without_that_drive_in(monkeypatch):
+    """As the monitor: a direction whose path the follower drives into something is searched again with a 1 m drive
+    in, then without the drive in that path took."""
+    from husky_assembly_tamp.base_planner.support import PlanResult
+
+    calls = []
+
+    def plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, follow, skip=(),
+                 followed_in=None):
+        calls.append((backwards, settings.lead, tuple(skip)))
+        if followed_in is not None:
+            followed_in.append("forwards")
+        return PlanResult(np.zeros((2, 3)) if skip else None, "the path as followed hits post", 0.0)
+
+    monkeypatch.setattr(lattice, "_plan_one", plan_one)
+    world = SimpleNamespace(hit_by=lambda own, pose, margin: None, clearance=lambda own, poses: [1.0])
+    result = lattice.plan(world, ROBOT, START, GOAL, lattice.threading.Event(), lattice.Settings(lead=0.5))
+    assert result.path is not None
+    assert calls == [(False, 0.5, ()), (False, lattice.LONG_LEAD, ()), (False, 0.5, ("forwards",))]
+
+
+def test_plan_drive_tries_a_target_with_little_room_again_moved_to_where_there_is_more(monkeypatch, world, model):
+    """As the monitor: with no path to the target as given, 3 cm from a post, the search runs again to a target up
+    to 4 cm away with more room, and the result says how it moved."""
+    from husky_assembly_tamp.base_planner.support import PlanResult
+
+    # The chassis reaches 0.45 m ahead of the target: the post's near face is 3 cm beyond it.
+    post = Body("test/post", box_geometry((0.1, 0.1, 2.0)), Pose((GOAL[0] - 0.53, 0.0, 1.0)), label="post")
+    world.sync(_scene(model, [post]))
+    goals = []
+
+    def plan(world, own, start, goal, abort, settings):
+        goals.append(tuple(goal))
+        return PlanResult(None if len(goals) == 1 else np.array([start, goal]), "no way", 0.0,
+                          follow={"x_icrs": [], "simulate_s": 0.0, "check_s": 0.0, "refused": []})
+
+    monkeypatch.setattr(lattice, "plan", plan)
+    result = plan_drive(world, ROBOT, START, GOAL)
+    assert goals[0] == GOAL and goals[1][0] == pytest.approx(GOAL[0] + 0.04)
+    assert result.path is not None and result.moved.startswith("target moved 4 cm, +0° for room (")
+    # * A target with the margin's room is planned to as given only.
+    world.sync(_scene(model))
+    goals.clear()
+    assert plan_drive(world, ROBOT, START, GOAL).moved == "" and goals == [GOAL]
+
+
 # -----------------------------------------------------------------------------
 # * The drive-in check (DriveIn)
 # -----------------------------------------------------------------------------
@@ -250,6 +314,26 @@ def test_drive_in_checks_a_reused_path_as_followed_without_simulating_it_again(m
     drive = _drive_in(monkeypatch, model, [POST], follower=FOLLOWER, x_icr_spread=0.0)
     try:
         assert drive(SLANTED) == "" and not drive.followed and drive.summary()["not_followed"] == "the xICR spread is 0"
+    finally:
+        drive.close()
+
+
+def test_drive_in_plans_with_the_monitors_settings_given_and_a_wiggles_xicr_in_the_follower_model(monkeypatch, model):
+    """The xICR given replaces the follower model's, and the lead, margins and spread reach the search."""
+    asked = {}
+    plan_drive = drive_in.plan_drive
+    monkeypatch.setattr(drive_in, "plan_drive", lambda *args, **more: asked.update(more) or plan_drive(*args, **more))
+    _follower_off_by(monkeypatch, 0.0)
+    drive = _drive_in(monkeypatch, model, [], follower=FOLLOWER, x_icr=-0.03, x_icr_spread=0.02, lead=0.3,
+                      margin=0.08, narrow_margin=0.04)
+    try:
+        assert drive(ALONG) == ""
+        assert asked["follower"] == {"xICR": -0.03} and FOLLOWER == {"xICR": -0.0171}
+        assert (asked["x_icr_spread"], asked["lead"], asked["narrow_margin"]) == (0.02, 0.3, 0.04)
+        summary = drive.summary(ALONG)
+        assert (summary["x_icr"], summary["lead"]) == (-0.03, 0.3)
+        assert (summary["margin"], summary["narrow_margin"]) == (0.08, 0.04)
+        assert summary["follow"]["x_icrs"] == pytest.approx([-0.05, -0.03, -0.01]) and summary["moved"] == ""
     finally:
         drive.close()
 
@@ -299,7 +383,7 @@ def test_drive_in_takes_a_search_run_elsewhere_only_when_its_answer_needs_a_sear
     try:
         searched = drive.search(ALONG)
         np.testing.assert_allclose(searched.path[0], START, atol=1e-9)
-        monkeypatch.setattr(drive_in, "plan_drive", lambda *args: pytest.fail("searched here"))
+        monkeypatch.setattr(drive_in, "plan_drive", lambda *args, **more: pytest.fail("searched here"))
         drive.expect(ALONG, lambda: searched)
         assert drive(ALONG) == "" and drive.summary(ALONG)["points"] == [list(map(float, p)) for p in searched.path]
         nearly = [ALONG[0] + 0.01]
@@ -344,7 +428,8 @@ def test_the_second_direction_gets_its_own_time_after_the_first(monkeypatch, sec
     from husky_assembly_tamp.base_planner.support import PlanResult
 
     deadlines = []
-    monkeypatch.setattr(lattice, "_plan_one", lambda *args: deadlines.append(args[7]) or PlanResult(None, "no", 0.0))
+    monkeypatch.setattr(lattice, "_plan_one",
+                        lambda *args, **more: deadlines.append(args[7]) or PlanResult(None, "no", 0.0))
     world = SimpleNamespace(hit_by=lambda own, pose, margin: None, clearance=lambda own, poses: [1.0])
     began = lattice.time.time()
     lattice.plan(world, ROBOT, START, GOAL, lattice.threading.Event(),

@@ -1,7 +1,7 @@
 # * Copy of husky-assembly-teleop `husky_assembly_teleop/plugins/base_planner/path.py` at monitor commit b75b9975.
 # * Kept close to the original so it can be re-synced: what is here is verbatim, the rest is cut.
-# * Cut: `BasePath` and the timing (`timed_path`, speeds, `speed_scales`, `slowed`), the follower (`driven`,
-# *      `move_margins`, `_heading`, the crl_husky imports), the RRT's helpers (`steer_cost`, `steer_points`,
+# * Cut: `BasePath` and the timing (`timed_path`, speeds, `speed_scales`, `slowed`), the follower (`driven` and
+# *      `_heading` are in `follow.py`; `move_margins`, the crl_husky imports), the RRT's helpers (`steer_cost`, `steer_points`,
 # *      `round_corners`, `_arc`, ARC_STEP).
 # * Changed: the module docstring's summary line.
 """

@@ -76,6 +76,9 @@ ensure_sibling_packages()
 
 import numpy as np  # noqa: E402
 
+from husky_assembly_tamp.base_planner.follow import XICR_SPREAD  # noqa: E402
+from husky_assembly_tamp.base_planner.lattice import NARROW_MARGIN  # noqa: E402
+from husky_assembly_tamp.base_planner.support import BASE_PLAN_DISTANCE, LEAD  # noqa: E402
 from husky_assembly_tamp.benchmark.drive_in import DriveIn  # noqa: E402
 from husky_assembly_tamp.benchmark.follow_on import FollowOn  # noqa: E402
 from husky_assembly_tamp.benchmark.plot_motion import plot_planned_motion  # noqa: E402
@@ -563,13 +566,19 @@ def plan_carry(args) -> int:
         print("[plan] the start is fixed: no drive-in check (it was made when the carry was planned)")
     elif (args.cdfm_backend == "prm" or args.starts_file) and args.station is not None and not args.no_drive_in:
         station = [args.station[0], args.station[1], float(np.radians(args.station[2]))]
-        drive = DriveIn(process, args.bar, names, station, base=base, time_limit=args.drive_time_limit,
-                        log=lambda line: print(line[:200]))
+        # * As the monitor's base planner plans it: its Margin, Narrow margin, Lead and xICR spread, and the
+        # * turning centre its last wiggle measured.
+        drive = DriveIn(process, args.bar, names, station, base=base, margin=args.drive_margin,
+                        time_limit=args.drive_time_limit, log=lambda line: print(line[:200]),
+                        x_icr_spread=args.drive_xicr_spread, x_icr=args.drive_xicr, lead=args.drive_lead,
+                        narrow_margin=args.drive_narrow_margin)
         print(f"[plan] the start must be a loading posture the base can drive in with from the station at "
               f"({args.station[0]:.2f}, {args.station[1]:.2f}) m, {args.station[2]:.0f} deg")
         if drive.followed:
             print(f"[plan] a drive in must be clear as the follower drives it, simulated with the true xICR at the "
-                  f"model's ({drive.follower['xICR']:+.4f} m) and {drive.x_icr_spread:.2f} m either side")
+                  f"{'wiggle' if args.drive_xicr is not None else 'model'}'s ({drive.follower['xICR']:+.4f} m) and "
+                  f"{drive.x_icr_spread:.3f} m either side; lead {drive.lead:.2f} m, margin {drive.margin:.2f} m, "
+                  f"{drive.narrow_margin:.3f} m in narrow places")
         else:
             print(f"[plan] ! drive ins are NOT checked as followed, as planned only: {drive.not_followed}")
     elif args.cdfm_backend == "prm" or args.starts_file:
@@ -781,6 +790,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--drive-time-limit", type=float, default=10.0,
                         help="time limit of one base search of the drive-in check, seconds: its first direction "
                              "gets this less 3 s, the second 2 s more")
+    parser.add_argument("--drive-xicr", type=float, default=None,
+                        help="the drive in's turning centre, metres, as the monitor's base wiggle measured it "
+                             "(crl_husky's xICR, e.g. -0.017): the follower drives with it and the true one lies "
+                             "around it (default: the robot's follower model's)")
+    parser.add_argument("--drive-xicr-spread", type=float, default=XICR_SPREAD,
+                        help="how far the true xICR may be from that, either way, metres (the monitor's xICR "
+                             "spread); 0 checks drive ins as planned only, not as followed")
+    parser.add_argument("--drive-lead", type=float, default=LEAD,
+                        help="straight drive onto the base pose, metres (the monitor's Lead m)")
+    parser.add_argument("--drive-margin", type=float, default=BASE_PLAN_DISTANCE,
+                        help="the drive in keeps this far from everything where it can, metres (the monitor's "
+                             "Margin m)")
+    parser.add_argument("--drive-narrow-margin", type=float, default=NARROW_MARGIN,
+                        help="and this far where it cannot, metres (the monitor's Narrow margin m)")
     parser.add_argument("--save-carry", action="store_true",
                         help="with the roadmap backend: also keep the plan next to the roadmap as carry.json, the "
                              "carry the monitor loads the bar for (not with --start-from or --base-shift)")

@@ -1,26 +1,27 @@
 # * Copy of husky-assembly-teleop `husky_assembly_teleop/plugins/base_planner/algorithms/lattice.py` at monitor commit
-# * b75b9975. Kept close to the original so it can be re-synced: what is not listed here is verbatim.
-# * Cut: the viser `Lattice` class, the FOLLOWED layer, the wiggle's model and true xICR, the search's xICR range
-# *      and swing, the second search without a drive in refused as followed, `BasePath` and its timing,
-# *      `PlanResult.hit`.
-# * Changed, all marked "Geometry only" or listed here:
+# * d88e4fdc. Kept close to the original so it can be re-synced: what is not listed here is verbatim.
+# * Cut: the viser `Lattice` class, the FOLLOWED layers, a true xICR apart from the follower model's (a wiggle's
+# *      goes into `Settings.follower`), `BasePath` and its timing, `PlanResult.hit` and `closest`, `_named`,
+# *      `_headline` and what `_plan_one` did with `stuck`.
+# * Changed:
 # * - `Settings`: `x_icr`, `time_limit` and `follower` (the model itself) instead of `follower_model` (its name).
-# * - `plan`: no `hit` in its results; the time limit is `settings.time_limit`.
-# * - `_plan_one`: one turning centre and no swing; `hits` checks the poses of the turning centre's path instead of
-# *   `path.driven`; `follows` checks the returned waypoints first, then simulates the follower as the monitor
-# *   does (`follow.simulated`, at commit 50c04fc6) when `Settings.follower` is given; `found` returns the
-# *   waypoints as an array (`_points`) with the traces; `tried` and `found` draw no traces.
-# * Added at the end: `_points`, `drive_margins`, `plan_drive`.
+# * - `plan`: no `hit` in its results; the time limits are the settings'.
+# * - `_plan_one`: without `Settings.follower` (marked "Geometry only") one turning centre and no swing, and `hits`
+# *   checks the poses of the turning centre's path instead of `follow.driven`; `follows` checks the returned
+# *   waypoints first, then simulates the follower (`follow.simulated`); `found` returns the waypoints as an array
+# *   (`_points`) with the traces; `tried` and `found` draw no traces; a failure's reason is its full story.
+# * Added at the end: `_points`, `drive_margins`, `roomier_goal` (from the monitor's `search.py`), `plan_drive`.
 # * Added: `Settings.one_way_no` and EXHAUSTED (off by default: `plan` then searches both ways as the monitor does).
 """
 Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they fit, and lines up exactly where it must.
 
-- ! The search is geometry only: the monitor checks every move as its path follower would drive it, for a range of
-  turning centres. Here a move is checked where it is planned, for one turning centre.
-- The path found is checked as followed, as in the monitor: the follower simulated with the true turning centre at
-  the model's and `Settings.x_icr_spread` either side. ! Only with `Settings.follower`; else its waypoints only.
-- ! Not ported: the search's xICR range and swing, `roomier_goal`, `narrowed`, the wiggle's model, and the second
-  search without a drive in refused as followed.
+- With `Settings.follower`, as in the monitor: each move is checked as the follower drives it (`follow.driven`) at
+  both ends of the xICR range, and the path found as the follower, simulated, drives it across the range.
+- ! Without it (no crl_husky, or a spread of 0) the search is geometry only: a move is checked where it is planned,
+  for one turning centre, and the path found by its waypoints.
+- A path refused as followed is searched again within the direction's time, with a longer drive in (LONG_LEAD), then
+  without that drive in. `plan_drive` tries a target with little room again moved a little (`roomier_goal`).
+- ! Not ported: `narrowed` (the slowing in narrow places).
 - Plans the turning centre (`Settings.x_icr` ahead of base_footprint), which moves like an ideal differential drive:
   a turn on the spot turns about that centre. Checks and the path returned are in base_footprint poses.
 - Moves: drive straight or along an arc, forwards or backwards, or turn on the spot. Through a narrow place (a portal)
@@ -44,13 +45,14 @@ import math
 import threading
 import time
 from dataclasses import dataclass, replace
+from typing import Collection
 
 import numpy as np
 from scipy.signal import fftconvolve
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from .follow import XICR_SPREAD, simulated, thinned, xicr_range
+from .follow import XICR_SPREAD, XICR_STEP, driven, simulated, thinned, xicr_range
 from .path import SETTLE_DISTANCE, densify, steer
 from .support import BASE_PLAN_DISTANCE, LEAD, POSITION_STEP, TIME_LIMIT, Debug, PlanResult, end_margins, yaw_step
 from .world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
@@ -71,6 +73,8 @@ TURNS = (2.5, 5.0, 7.5, 15.0, 30.0, 45.0, 90.0, 135.0, 180.0)
 #: the follower may circle the end of a shorter drive for ever (crl_husky pure pursuit, simulated: `follow.followed`).
 BIG_TURN = 45.0
 MIN_DRIVE = 0.3
+#: A path refused as followed is searched again with this straight drive onto the target, metres (`plan`).
+LONG_LEAD = 1.0
 #: A move costs the metres driven, REVERSE_WEIGHT more per metre backwards, CURVE_WEIGHT per radian turned while
 #: driving, the turn weight per radian turned on the spot plus STOP, and STOP per change of direction.
 TURN_WEIGHT = 0.6   # m/rad
@@ -185,9 +189,9 @@ class Settings:
     Attributes:
         x_icr: How far base_footprint lies ahead of the robot's turning centre, metres (negative: behind), as
             crl_husky's xICR. Used without `follower`, whose xICR counts otherwise.
-        x_icr_spread: How far the robot's true xICR may be from the model's, either way, metres: the path found is
-            simulated at both ends and the model's. 0: not simulated.
-        follower: The robot model the onboard follower runs with (`follow.robot_model`); None: not simulated.
+        x_icr_spread: How far the robot's true xICR may be from the model's, either way, metres: moves are checked
+            as driven at both ends, the path found simulated at both ends and the model's. 0: geometry only.
+        follower: The robot model the onboard follower runs with (`follow.robot_model`); None: geometry only.
         lead: Straight drive onto the target, metres, from where the robot has room; 0 for none.
         turn_weight: Metres of driving one radian of turning on the spot is worth.
         margin: Keep at least this far from everything else, metres.
@@ -250,25 +254,46 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
     backwards_first = world.clearance(own, [goal])[0] < world.clearance(own, [start])[0]
     reasons = []
     for k, backwards in enumerate((backwards_first, not backwards_first)):
-        debug.note(f"search {'back from the target' if backwards else 'from the start'}")
+        side = "back from the target" if backwards else "from the start"
+        debug.note(f"search {side}")
         second = settings.time_limit if settings.second_limit is None else settings.second_limit
-        result = _plan_one(world, own, start, goal, abort, settings, debug,
-                           started + settings.time_limit - FINISH_RESERVE + k * second, backwards, follow)
+        deadline, followed_in = started + settings.time_limit - FINISH_RESERVE + k * second, []
+        result = _plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, follow,
+                           followed_in=followed_in)
+        if result.path is None and followed_in and not abort.is_set():
+            # * The path found drove in from one side and the follower, as simulated, hits something on it. Searched
+            #   again in the time left: first with a longer drive in, for half of that time, where the follower
+            #   settles after the turn onto it before it is close; then without that drive in, as the other finish
+            #   may well be clear, the other drive in or the target itself without one.
+            retries = [(replace(settings, lead=LONG_LEAD), ())] if settings.lead < LONG_LEAD else []
+            for retry, skip in (*retries, (settings, tuple(followed_in))):
+                how = f"without the drive in {skip[0]}" if skip else f"with a drive in of {LONG_LEAD:g} m"
+                debug.note(f"search {side} again, {how}: refused as followed")
+                until = deadline if skip else (time.time() + deadline) / 2.0
+                again = _plan_one(world, own, start, goal, abort, retry, debug, until, backwards, follow, skip=skip)
+                if again.path is not None:
+                    result = again
+                    break
         if result.path is not None or abort.is_set():
             return PlanResult(result.path, result.reason, time.time() - started, direct=result.direct,
                               traces=result.traces, follow=follow)
-        reasons.append(f"{'back from the target' if backwards else 'from the start'}: {result.reason}")
+        reasons.append(f"{side}: {result.reason}")
         if settings.one_way_no and EXHAUSTED in result.reason:
             break
     return PlanResult(None, "; ".join(reasons), time.time() - started, follow=follow)
 
 
 def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Event, settings: Settings, debug: Debug,
-              deadline: float, backwards: bool, follow: dict | None = None) -> PlanResult[np.ndarray]:
+              deadline: float, backwards: bool, follow: dict | None = None, skip: Collection[str] = (),
+              followed_in: list | None = None) -> PlanResult[np.ndarray]:
     """`plan` in one direction, searching until `deadline`.
 
-    - `backwards`: the search runs from the start of the drive in back to `start`; the path found is reversed, then
+    - `backwards`: the search runs from the starts of the drives in back to `start`; the path found is reversed, then
       driven in onto `goal` as usual.
+    - `skip`: drives in left out, "forwards" or "backwards"; with none left the search finishes at the target itself,
+      as when neither drive in has room.
+    - `followed_in`: gets the drive in ("forwards" or "backwards") of a path refused as followed: `plan` then searches
+      again without it, to the other drive in, or to the target itself.
     - `follow`: gets the xICRs simulated, the time simulating and checking the traces took, and each path refused as
       followed (`PlanResult.follow`).
     """
@@ -287,18 +312,24 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     def failed(reason: str) -> PlanResult[np.ndarray]:
         return PlanResult(None, "cancelled" if abort.is_set() else reason, time.time() - started)
 
-    # * The follower's model, when the path found is simulated as followed.
+    # * The follower's model, when moves and the path found are checked as followed.
     model = settings.follower if settings.x_icr_spread > 0.0 else None
     x_model = settings.x_icr if settings.follower is None else settings.follower["xICR"]
-    # * Plan the turning centre: `ahead` metres ahead of base_footprint along its heading.
+    # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading.
     ahead = -x_model
-    # ! Geometry only: the search checks one turning centre where the monitor checks a range of them, so a turn
-    #   leaves the base nowhere off the path (no swing).
-    icrs = ends = (x_model,)
-    swing = 0.0
-    turn_step = yaw_step(world, own, icrs)
-    # The step the simulated traces are thinned to, as the monitor's: for the whole xICR range.
-    trace_step = yaw_step(world, own, (*xicr_range(x_model, settings.x_icr_spread), x_model))
+    if model is None:
+        # ! Geometry only: the search checks one turning centre, so a turn leaves the base nowhere off the path.
+        icrs = ends = (x_model,)
+        swing = 0.0
+    else:
+        low_icr, high_icr = xicr_range(x_model, settings.x_icr_spread)
+        icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
+        # The search checks the ends of the range only; the path as followed is checked at the ends and the model's.
+        ends = (low_icr, high_icr)
+        # How far the true turning centre may be from the follower's: a turn may leave the base this far off the
+        # path per unit of chord turned.
+        swing = settings.x_icr_spread
+    turn_step = yaw_step(world, own, (*ends, x_model))
     # The last check that failed: where, with which xICR, and what happened.
     failure: list = []
 
@@ -312,9 +343,10 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         """
         turns = any(abs(b[2] - a[2]) > 1e-9 for a, b in zip(poses[:-1], poses[1:]))
         for icr in xicrs if turns else xicrs[:1]:
-            # ! Geometry only: base_footprint along the turning centre's path, in small steps. The monitor's
-            #   `path.driven` gives these same poses when the follower's model is exact.
-            points = [_to_base(pose, ahead) for pose in densify(poses, POSITION_STEP, turn_step)]
+            # ! Geometry only without a follower model: base_footprint along the turning centre's path, in small
+            #   steps, which `driven` gives too when the follower's model is exact.
+            points = ([_to_base(pose, ahead) for pose in densify(poses, POSITION_STEP, turn_step)] if model is None
+                      else driven([_to_base(pose, ahead) for pose in poses], icr, x_model, POSITION_STEP, turn_step))
             # * The end first: most moves into something end in it, and it costs one check.
             for pose in points[-1:] + points[:-1]:
                 if abort.is_set():
@@ -379,7 +411,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
                 if why:
                     failure[:] = [tuple(trace[-1]), icr, f"does not finish ({why})", None]
                     return False
-                for pose in thinned(trace, POSITION_STEP, trace_step):
+                for pose in thinned(trace, POSITION_STEP, turn_step):
                     if abort.is_set():
                         return False
                     other = hit_by(tuple(pose), margin)
@@ -461,16 +493,19 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
             along -= PORTAL_STEP
         return start_of(distance)
 
-    # * Reach the target driving straight, from the side facing the start first. In a narrow place the drive in starts
-    # * `lead` before where the robot has room again, so it lines up there, not in the narrow place; with no such room,
-    # * a drive in of just `lead` that keeps the margin. Either is shortened until its start has room to turn onto it.
-    # * Only then the far side, which needs a way round the target.
-    arrive, refused = goal, []
+    # * Reach the target driving straight, forwards or backwards: the search finishes at either drive in, the side
+    # * facing the start listed first. In a narrow place the drive in starts `lead` before where the robot has room
+    # * again, so it lines up there, not in the narrow place; with no such room, a drive in of just `lead` that keeps
+    # * the margin. Either is shortened until its start has room to turn onto it.
+    arrives, refused, names = [], [], []
+    heading = np.array([math.cos(goal[2]), math.sin(goal[2])])
     if settings.lead > 0.0:
-        heading = np.array([math.cos(goal[2]), math.sin(goal[2])])
         behind = 1.0 if np.dot(heading, np.subtract(goal[:2], start[:2])) >= 0.0 else -1.0
         for side in (behind, -behind):
             name, back = "forwards" if side > 0 else "backwards", -side * heading
+            if name in skip:
+                refused.append(f"{name}: left out, its path as followed was refused")
+                continue
             reach, why = room_along(back)
             pose = None
             if reach is not None:
@@ -482,30 +517,38 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
                     if pose is None:
                         refused.append(f"{name} short: {why}")
             if pose is not None:
-                arrive = pose
-                break
-    tail = [goal] if arrive != goal else []
-    debug.path(LEAD_IN[0], [arrive, goal], LEAD_IN[1])
-    lead_note = (f"straight in {'forwards' if np.dot(np.subtract(goal[:2], arrive[:2]), heading) > 0 else 'backwards'}"
-                 f" over {math.dist(arrive[:2], goal[:2]):.2f} m"
+                arrives.append(pose)
+                names.append(name)
+    tail = [goal] if arrives else []
+    arrives = arrives or [goal]
+    for arrive in arrives:
+        debug.path(LEAD_IN[0], [arrive, goal], LEAD_IN[1])
+
+    def way_in(arrive) -> str:
+        """The drive in from `arrive`, as text."""
+        forwards = np.dot(np.subtract(goal[:2], arrive[:2]), heading) > 0
+        return f"straight in {'forwards' if forwards else 'backwards'} over {math.dist(arrive[:2], goal[:2]):.2f} m"
+
+    lead_note = (" or ".join(way_in(arrive) for arrive in arrives)
                  if tail else f"no straight drive in ({'; '.join(refused) or 'lead 0'})")
     target_room = room(goal)
     passed = f" ({'; '.join(refused)} refused)" if tail and refused else ""
     lap(f"lead: {lead_note}{passed}. Room (margin {margin * 100:.0f} cm): start {room(start)}, target {target_room}"
-        + (f", start of the drive in {room(arrive)}" if tail else ""))
+        + (f", start of the drive in {' or '.join(room(arrive) for arrive in arrives)}" if tail else ""))
 
     # * From here on in turning-centre poses.
-    start_c, arrive_c, tail_c = (_to_centre(start, ahead), _to_centre(arrive, ahead),
-                                 [_to_centre(pose, ahead) for pose in tail])
+    start_c, tail_c = _to_centre(start, ahead), [_to_centre(pose, ahead) for pose in tail]
+    arrives_c = [_to_centre(arrive, ahead) for arrive in arrives]
 
-    # * One move onto the lead's start, if it is clear.
-    join = _join(start_c, arrive_c)
-    if join:
-        poses = [start_c] + join + _continued(tail_c, arrive_c[2], join[-1][2])
-        if not roomy(poses, icrs, _track(poses, swing)):
-            if follows(_sent(poses, ahead)):
-                return found(_sent(poses, ahead), direct=True)
-            tried("one move: as followed,")
+    # * One move onto a lead's start, if it is clear; a short drive in after a big turn is fragile too.
+    for arrive_c in arrives_c:
+        join = _join(start_c, arrive_c)
+        poses = join and [start_c] + join + _continued(tail_c, arrive_c[2], join[-1][2])
+        if poses and not _fragile(poses):
+            if not roomy(poses, icrs, _track(poses, swing)):
+                if follows(_sent(poses, ahead)):
+                    return found(_sent(poses, ahead), direct=True)
+                tried("one move: as followed,")
     if abort.is_set():
         return failed("cancelled")
     if failure:
@@ -514,16 +557,16 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     else:
         lap("one move: none that the follower drives reliably")
 
-    low = np.minimum.reduce([start[:2], arrive[:2], goal[:2]]) - PADDING
+    low = np.minimum.reduce([start[:2], *(arrive[:2] for arrive in arrives), goal[:2]]) - PADDING
     shape = tuple(int(math.ceil(size / CELL)) + 1 for size in np.maximum.reduce(
-        [start[:2], arrive[:2], goal[:2]]) + PADDING - low)
-    # * Backwards: the cost map leads to the start, and the search starts at the start of the drive in.
-    cost_map = _CostMap(world, own, low, shape, start if backwards else arrive,
+        [start[:2], *(arrive[:2] for arrive in arrives), goal[:2]]) + PADDING - low)
+    # * Backwards: the cost map leads to the start, and the search starts at the starts of the drives in.
+    cost_map = _CostMap(world, own, low, shape, [start] if backwards else arrives,
                         min(settings.turn_weight, CURVE_WEIGHT) if settings.curves else settings.turn_weight, full,
                         margin)
     debug.points(FLOOR[0], cost_map.nowhere(), FLOOR[1])
     debug.points(PORTALS[0], cost_map.portals, PORTALS[1])
-    way = cost_map.way(arrive if backwards else start)
+    way = cost_map.way(min(arrives, key=lambda arrive: cost_map(*arrive)) if backwards else start)
     for (x0, y0, _), (x1, y1, fits) in zip(way[:-1], way[1:]):
         if fits:
             debug.lines(MAP_WAY[0], [((x0, y0), (x1, y1))], MAP_WAY[1])
@@ -580,14 +623,15 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
 
     narrowing = roomy if full > margin + 1e-9 else None
     if backwards:
-        corners, reason = _search(arrive_c, start_c, [], ahead, cost_map, centred, hits, failure, touched, ends, swing,
-                                  settings, deadline, abort, debug, aim="the start", roomy=narrowing, flip=True)
-        # ? Searched backwards, the drift slack and a big turn's drive after it count in search order; the check as
-        #   followed below decides in driving order.
-        corners = corners and corners[::-1] + tail_c
+        # ? Searched backwards, the drift slack and a big turn's drive after it count in search order, and a finish
+        #   is checked for fragile turns in driving order too; the check as followed below decides.
+        corners, reason = _search([(arrive_c, tail_c) for arrive_c in arrives_c], [(start_c, [])], ahead, cost_map,
+                                  centred, hits, failure, touched, ends, swing, settings, deadline, abort, debug,
+                                  aim="the start", roomy=narrowing, flip=True)
     else:
-        corners, reason = _search(start_c, arrive_c, tail_c, ahead, cost_map, centred, hits, failure, touched, ends,
-                                  swing, settings, deadline, abort, debug, roomy=narrowing)
+        corners, reason = _search([(start_c, [])], [(arrive_c, tail_c) for arrive_c in arrives_c], ahead, cost_map,
+                                  centred, hits, failure, touched, ends, swing, settings, deadline, abort, debug,
+                                  roomy=narrowing)
     if corners is None:
         return failed(f"{reason}. Target: {target_room}, {lead_note}{passed}")
     corners = _merged(corners)
@@ -604,30 +648,34 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         if abort.is_set():
             return failed("cancelled")
         tried("path as followed")
+    if followed_in is not None and tail:
+        # * The drive in the path took: the finish it passes closest to (it passes through it).
+        used = min(range(len(arrives_c)), key=lambda index: min(
+            math.hypot(corner[0] - arrives_c[index][0], corner[1] - arrives_c[index][1]) for corner in corners))
+        followed_in.append(names[used])
     if model is None:
         return failed(f"the path found {failure[2]} at ({failure[0][0]:.2f}, {failure[0][1]:.2f}) when checked again")
-    # * The monitor's wording.
     return failed(f"the path as followed {failure[2]} with xICR {failure[1]:+.3f} m at "
                   f"({failure[0][0]:.2f}, {failure[0][1]:.2f})")
 
 
 class _CostMap:
-    """Cost still to go from a pose to the lead's start, on a coarse map of where the robot's shape fits per heading.
+    """Cost still to go from a pose to the nearest of its targets, on a coarse map of where the robot's shape fits.
 
     Turning costs as in the search; at each heading it moves forwards or backwards in the grid directions within
     MAP_SLIP of the heading, never sideways, but may skip a cell (knight moves).
     """
 
-    def __init__(self, world: PlanningWorld, own: str, low, shape: tuple[int, int], target, turn_weight: float,
+    def __init__(self, world: PlanningWorld, own: str, low, shape: tuple[int, int], targets, turn_weight: float,
                  margin: float = 0.0, narrow: float | None = None):
-        """Map where the robot fits, and run Dijkstra over (x, y, heading) from the target.
+        """Map where the robot fits, and run Dijkstra over (x, y, heading) from the targets.
 
         Args:
             world: The planning world, already synced.
             own: The robot to plan for, by id.
             low: (x, y) of the centre of the search grid's cell (0, 0), metres.
             shape: The search grid's cells along x and y (CELL apart).
-            target: (x, y, yaw) to measure to.
+            targets: (x, y, yaw) poses to measure to: the cost to go is to the nearest.
             turn_weight: Metres of driving one radian of turning is worth.
             margin: Grow the robot's shape by this much, metres, to the search-grid cell: as the search checks it.
             narrow: Where only a shape grown by this much fits, driving costs NARROW_WEIGHT times more; None: `margin`.
@@ -703,11 +751,11 @@ class _CostMap:
         join(np.s_[:, :, :], (slice(None), slice(None), np.roll(np.arange(MAP_HEADINGS), -1)), turn)
         # The edges between grid nodes, with their length before weighting.
         self._edges = tuple(np.concatenate(part) for part in (rows, cols, lengths))
-        # A source node joined to the target's cell at every heading, by the turn to the target's yaw.
-        i, j = self._cell(target)
+        # A source node joined to each target's cell at every heading, by the turn to that target's yaw.
         headings = 2.0 * math.pi * np.arange(MAP_HEADINGS) / MAP_HEADINGS
-        self._source = (np.full(MAP_HEADINGS, index.size), index[i, j],
-                        turn_weight * np.abs(np.angle(np.exp(1j * (headings - target[2])))) + 1e-6)
+        sources = [(np.full(MAP_HEADINGS, index.size), index[self._cell(target)],
+                    turn_weight * np.abs(np.angle(np.exp(1j * (headings - target[2])))) + 1e-6) for target in targets]
+        self._source = tuple(np.concatenate(part) for part in zip(*sources))
         # Where the robot does not fit counts BLOCKED times, where it fits with little room more as it has less, and
         # where the search's moves hit, more as they hit.
         self._fits = np.where(fits, BLOCKED, np.where(hit, NARROW_WEIGHT, 1.0) * room[:, :, None])
@@ -756,7 +804,7 @@ class _CostMap:
         return math.inf
 
     def way(self, pose) -> list[tuple[float, float, bool]]:
-        """The way the cost map sees from `pose` to its target: (x, y, whether the robot fits there at that heading)."""
+        """The way the cost map sees from `pose` to a target: (x, y, whether the robot fits there at that heading)."""
         i, j = self._cell(pose)
         k = int(round(pose[2] * MAP_HEADINGS / (2.0 * math.pi))) % MAP_HEADINGS
         nx, ny = self._shape
@@ -856,15 +904,36 @@ class _Node:
         return self.slack0 * max(0.0, 1.0 - self.since / SETTLE_DISTANCE)
 
 
-def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits, failure: list, touched, ends,
+@dataclass
+class _Stuck:
+    """Where a search that found no path got closest, for the plan's one-line reason and its drawing.
+
+    Attributes:
+        distance: How far from `where` it got, metres; 0 when it got there and only the path as followed hit.
+        where: What it aimed at: "the start of the drive in", "the target" or "the start".
+        poses: base_footprint poses from where the search began (the start, or the target when searched back from
+            it) to the closest pose; or the follower's trace from the start to where it hit.
+        near: What the moves near the closest pose hit, and how often.
+        block: (base_footprint pose, clearance) of a move near it that hit the most hit of those; None if none did.
+    """
+
+    distance: float
+    where: str
+    poses: list
+    near: Counter
+    block: tuple | None
+
+
+def _search(starts, finishes, ahead: float, cost_map: _CostMap, centred, hits, failure: list, touched, ends,
             swing: float, settings: Settings, deadline: float, abort: threading.Event, debug: Debug,
-            aim: str | None = None, roomy=None, flip: bool = False):
-    """Hybrid A* over turning-centre poses from start to the lead's start; each move is checked once taken.
+            aim: str | None = None, roomy=None, flip: bool = False, stuck_at: list | None = None):
+    """Hybrid A* over turning-centre poses from any of `starts` to any of `finishes`; each move is checked once taken.
 
     Args:
-        start: (x, y, yaw) to start from, of the turning centre, like all poses here.
-        arrive: (x, y, yaw) to finish at, by `_join`.
-        tail: Poses after `arrive` (the straight drive in), checked with the finish.
+        starts: (pose, after) per pose to start from: (x, y, yaw) of the turning centre, like all poses here; with
+            `flip`, `after` are the poses driven after it (its straight drive in), else empty.
+        finishes: (arrive, tail) per pose to finish at by `_join`, with the poses after it (its straight drive in),
+            checked with the finish.
         ahead: How far the turning centre lies ahead of base_footprint, metres.
         cost_map: Cost still to go, and the portals, both for base_footprint.
         centred: `centred(portal)` from `plan`: a portal's base_footprint lead-in and far-side poses, or None.
@@ -877,13 +946,15 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
         deadline: Give up at this time.
         abort: Set from the main thread to end the search early.
         debug: Where to record the search.
-        aim: What `arrive` is, for the reason; None: the target, or the start of the drive in with a `tail`.
+        aim: What the finishes are, for the reason; None: the target, or the start of the drive in with a `tail`.
         roomy: `hits` at the full margin, if it is more than the narrow one: moves clear only at the narrow margin cost
             NARROW_WEIGHT times as much. None: every clear move costs the same.
-        flip: The search runs back from the target: a move's poses are driven in the other order (`_backwards`).
+        flip: The search runs back from the target: a move's poses are driven in the other order (`_backwards`); a
+            finish whose path, driven with its start's `after`, is `_fragile` is refused.
+        stuck_at: Given a list, a search that ends without a path appends where it got closest (`_Stuck`).
 
     Returns:
-        tuple[list | None, str]: The poses from start to the end of `tail`, or None; and what happened.
+        tuple[list | None, str]: The poses in driving order, drive in included, or None; and what happened.
     """
     def base(pose) -> tuple[float, float, float]:
         return _to_base(pose, ahead)
@@ -931,12 +1002,22 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
         piece, big = _piece(parent.piece, parent.big, parent.backwards, [parent.pose, *via], flip)
         return _Node(via[-1], parent.cost + cost, index, via, backwards, slack0, since, piece, big)
 
+    def root(index: int) -> int:
+        """The index of the start a node comes from."""
+        while nodes[index].parent >= 0:
+            index = nodes[index].parent
+        return index
+
     def poses_to(index: int) -> list:
         chain = []
-        while index > 0:
+        while nodes[index].parent >= 0:
             chain.append(nodes[index])
             index = chain[-1].parent
-        return [start] + [pose for node in reversed(chain) for pose in node.via]
+        return [nodes[index].pose] + [pose for node in reversed(chain) for pose in node.via]
+
+    def short_of(pose) -> float:
+        """How far base_footprint at `pose` is from the nearest finish, metres."""
+        return min(math.dist(base(pose)[:2], base(arrive)[:2]) for arrive, _ in finishes)
 
     def portal_moves(node: _Node, index: int) -> list:
         """Moves through up to PORTAL_TRIES portals: lead-in within reach, far side closer to the target."""
@@ -966,11 +1047,14 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
                 out.append(("portal", k, 0.0))
         return out
 
-    nodes = [_Node(start, 0.0, -1, (start,), False, 0.0, 0.0)]
+    nodes = [_Node(pose, 0.0, -1, (pose,), False, 0.0, 0.0) for pose, _ in starts]
     # Entries: (cost + greed * to go, cost, tie-break, parent index, move); a node is made only once its entry is taken.
+    # A start's entry has parent index -1 - its index.
     ties = itertools.count()
     # The last item: the extra cost a move that fits only at the narrow margin was given, once checked (0: not yet).
-    heap = [(GREED * to_go(start), 0.0, next(ties), -1, None, cost_map.version, 0.0)]
+    heap = [(GREED * to_go(pose), 0.0, next(ties), -1 - k, None, cost_map.version, 0.0)
+            for k, (pose, _) in enumerate(starts)]
+    heapq.heapify(heap)
     relearned, since_relearn = 0, 0
     closed: set = set()
     entries: dict = {}
@@ -992,8 +1076,15 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
         debug.path(CLOSEST[0], [base(pose) for pose in poses_to(closest[1])], CLOSEST[1])
         debug.points(CLOSEST[0], [(x, y)], CLOSEST[1])
         near = Counter(what for pose, what in zip(hit, blocked) if math.dist(pose[:2], (x, y)) < NEAR)
-        where = aim or ("the start of the drive in" if tail else "the target")
-        return (f"{why}; closest {math.dist((x, y), base(arrive)[:2]):.1f} m from {where}, at "
+        where = aim or ("the start of the drive in" if finishes[0][1] else "the target")
+        if stuck_at is not None:
+            # * The refused move nearest the closest pose, of the thing hit most there.
+            top = near.most_common(1)[0][0] if near else None
+            blocks = [(math.dist(hit_at[k][0][:2], (x, y)), k) for k, what in enumerate(blocked) if what == top]
+            way = list(starts[root(closest[1])][1])[::-1] + poses_to(closest[1])
+            stuck_at.append(_Stuck(short_of(node.pose), where, [base(pose) for pose in way], near,
+                                   hit_at[min(blocks)[1]][:2] if blocks else None))
+        return (f"{why}; closest {short_of(node.pose):.1f} m from {where}, at "
                 f"({x:.2f}, {y:.2f}, {math.degrees(yaw) % 360:.0f}°)"
                 + (f", where moves hit {_most(near)}" if near else "")
                 + (f"; in all, moves hit {_most(Counter(blocked))}"
@@ -1006,7 +1097,7 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
             if time.time() > deadline:
                 return None, stuck(f"no path found in {budget:.0f} s")
             _, cost, _, parent_index, move, version, dear = heapq.heappop(heap)
-            node = nodes[0] if parent_index < 0 else child(nodes[parent_index], parent_index, move)
+            node = nodes[-1 - parent_index] if parent_index < 0 else child(nodes[parent_index], parent_index, move)
             if dear:
                 node = replace(node, cost=node.cost + dear)
             if version != cost_map.version:
@@ -1043,19 +1134,25 @@ def _search(start, arrive, tail, ahead: float, cost_map: _CostMap, centred, hits
                     continue
                 taken.append((base(parent.pose)[:2], base(node.pose)[:2]))
                 nodes.append(node)
-            index = len(nodes) - 1
+            index = len(nodes) - 1 if parent_index >= 0 else -1 - parent_index
             closed.add(key)
             closest = min(closest, (to_go(node.pose), index))
 
-            extra = []
-            if len(closed) % FINISH_EVERY == 1 or math.dist(node.pose[:2], arrive[:2]) < FINISH_NEAR:
+            every = len(closed) % FINISH_EVERY == 1
+            near = [(arrive, tail) for arrive, tail in finishes
+                    if every or math.dist(node.pose[:2], arrive[:2]) < FINISH_NEAR]
+            for arrive, tail in near:
                 join = _join(node.pose, arrive)
                 finish = join and [node.pose] + join + _continued(tail, arrive[2], join[-1][2])
-                if finish and not _cuts_short(node, finish, flip):
+                after = list(starts[root(index)][1])
+                driven = (poses_to(index) + finish[1:])[::-1] + after if flip and finish else finish
+                if finish and not _fragile(driven) and not _cuts_short(node, finish, flip):
                     if not hits(finish, ends, max(node.slack, _track(finish, swing))):
-                        return poses_to(index) + finish[1:], f"{len(closed)} nodes taken, {len(hit)} moves hit"
+                        poses = poses_to(index) + finish[1:]
+                        done = f"{len(closed)} nodes taken, {len(hit)} moves hit"
+                        return (poses[::-1] + after if flip else poses), done
                     refused.append(finish)
-                extra = portal_moves(node, index)
+            extra = portal_moves(node, index) if near else []
 
             for move in moves + extra:
                 next_node = child(node, index, move)
@@ -1358,8 +1455,9 @@ def _points(poses) -> np.ndarray:
     return points[np.concatenate([[True], np.any(np.abs(np.diff(points, axis=0)) > 1e-9, axis=1)])]
 
 
-def drive_margins(world: PlanningWorld, own: str, start, goal, margin: float) -> tuple[float, dict[str, float]]:
-    """The margins a drive from start to goal is planned with, as the monitor's planner plugin sets them.
+def drive_margins(world: PlanningWorld, own: str, start, goal, margin: float,
+                  narrow_margin: float = NARROW_MARGIN, moved=None) -> tuple[float, dict[str, float]]:
+    """The margins a drive from start to goal is planned with, as the monitor's `search_base` sets them.
 
     Args:
         world: The planning world, already synced.
@@ -1367,42 +1465,104 @@ def drive_margins(world: PlanningWorld, own: str, start, goal, margin: float) ->
         start: (x, y, yaw) where it is.
         goal: (x, y, yaw) where it should end up.
         margin: Keep at least this far from everything else where it can, metres.
+        narrow_margin: Where nothing keeps `margin`, keep at least this far, metres.
+        moved: The target planned to when it was moved for room (`roomier_goal`): measured too.
 
     Returns:
         tuple[float, dict[str, float]]: The margin kept in narrow places, and object id -> the smaller margin kept
         from what the start or goal is already closer to; both for `world.keeping`.
     """
-    narrow = min(margin, NARROW_MARGIN)
-    return narrow, end_margins(world.close_objects(own, (start, goal), narrow), narrow < margin)
+    narrow = min(margin, narrow_margin)
+    ends = (start, goal) if moved is None else (start, goal, moved)
+    return narrow, end_margins(world.close_objects(own, ends, narrow), narrow < margin)
+
+
+# * From the monitor's `husky_assembly_teleop/plugins/base_planner/search.py` at commit d88e4fdc, verbatim.
+#: A target with less room than the margin may move up to GOAL_SHIFT metres and GOAL_TURN radians, in GOAL_STEP and
+#: GOAL_TURN_STEP steps, to the nearest pose with nearly the most room there (within GOAL_GIVE of it): the arms'
+#: live IK takes up a few centimetres, and the guide counts a drive within 6 cm and 6 degrees as arrived.
+GOAL_SHIFT, GOAL_STEP = 0.04, 0.02            # m
+GOAL_TURN, GOAL_TURN_STEP = math.radians(4.0), math.radians(2.0)
+GOAL_GIVE = 0.01                              # m
+
+
+def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[tuple[float, float, float], str]:
+    """The target to plan to: `goal`, or the nearest pose near it with nearly the most room there.
+
+    Only a target with less room than `margin` moves, within GOAL_SHIFT and GOAL_TURN, and only to a pose with more
+    room; of the poses within GOAL_GIVE of the most room found, the nearest (a degree counts like 5 mm). True
+    distances, worker thread, world synced.
+
+    Returns:
+        tuple: The pose (x, y, yaw), and how it moved for the plan's line ("" if it did not).
+    """
+    goal = tuple(float(value) for value in goal)
+    here, _ = world.nearest(own, goal, margin)
+    if here >= margin - 1e-9:
+        return goal, ""
+    shifts = np.arange(-GOAL_SHIFT, GOAL_SHIFT + 1e-9, GOAL_STEP)
+    turns = np.arange(-GOAL_TURN, GOAL_TURN + 1e-9, GOAL_TURN_STEP)
+    room = [(world.nearest(own, (goal[0] + dx, goal[1] + dy, goal[2] + turn), margin)[0], dx, dy, turn)
+            for dx in shifts for dy in shifts if math.hypot(dx, dy) <= GOAL_SHIFT + 1e-9 for turn in turns]
+    most = max(clear for clear, *_ in room)
+    if most <= here + 1e-9:
+        return goal, ""
+    clear, dx, dy, turn = min((entry for entry in room if entry[0] >= most - GOAL_GIVE - 1e-9),
+                              key=lambda entry: math.hypot(entry[1], entry[2]) + 0.005 * abs(math.degrees(entry[3])))
+    if math.hypot(dx, dy) < 1e-9 and abs(turn) < 1e-9:
+        return goal, ""
+    return ((goal[0] + dx, goal[1] + dy, goal[2] + turn),
+            f"target moved {math.hypot(dx, dy) * 100:.0f} cm, {math.degrees(turn):+.0f}° for room ({here * 100:.0f} "
+            f"cm there, {clear * 100:.0f} cm here)")
 
 
 def plan_drive(world: PlanningWorld, own: str, start, goal, margin: float = BASE_PLAN_DISTANCE,
                time_limit: float = 8.0, one_way_no: bool = True, second_limit: float | None = None,
-               follower: dict | None = None, x_icr_spread: float = XICR_SPREAD) -> PlanResult[np.ndarray]:
+               follower: dict | None = None, x_icr_spread: float = XICR_SPREAD, lead: float = LEAD,
+               narrow_margin: float = NARROW_MARGIN) -> PlanResult[np.ndarray]:
     """Plan a collision-free base path from start to goal (x, y, yaw), the robot's arms and what it holds as synced.
 
-    The monitor's live planning without its `roomier_goal`: the goal is planned to exactly as given.
+    As the monitor's `search_base`, without its slowing: with no path to the goal as given, one with little room is
+    tried again moved a little to where there is more (`roomier_goal`), and `PlanResult.moved` says how.
 
     Args:
         world: The planning world, already synced.
         own: The robot to plan for, by id.
         start: (x, y, yaw) where it is, metres and radians.
         goal: (x, y, yaw) where it should end up.
-        margin: Keep at least this far from everything else where it can, metres; NARROW_MARGIN in narrow places,
+        margin: Keep at least this far from everything else where it can, metres; `narrow_margin` in narrow places,
             and less only from what the start or goal is already closer to.
         time_limit: `Settings.time_limit`, seconds: with both directions searched, "no path" takes up to about
-            twice this.
+            twice this, and as long again for a moved target.
         one_way_no: `Settings.one_way_no`: a direction that tried every pose it can reach answers for both.
         second_limit: `Settings.second_limit`: seconds for the second direction; None: `time_limit`.
-        follower: `Settings.follower`: the follower's robot model; ! None checks the path found as planned only.
+        follower: `Settings.follower`: the follower's robot model; ! None plans geometry only.
         x_icr_spread: `Settings.x_icr_spread`.
+        lead: `Settings.lead`.
+        narrow_margin: `Settings.narrow_margin`.
 
     Returns:
         PlanResult[np.ndarray]: The path's waypoints (x, y, yaw), shape (N, 3), yaw unwrapped, with its `traces`
-        as followed; or why there is none.
+        as followed; or why there is none to the goal as given.
     """
-    narrow, close = drive_margins(world, own, start, goal, margin)
-    with world.keeping(own, narrow, close):
-        return plan(world, own, start, goal, threading.Event(),
-                    Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no,
-                             second_limit=second_limit, follower=follower, x_icr_spread=x_icr_spread))
+    settings = Settings(margin=margin, time_limit=time_limit, one_way_no=one_way_no, second_limit=second_limit,
+                        follower=follower, x_icr_spread=x_icr_spread, lead=lead, narrow_margin=narrow_margin)
+
+    def planned(goal_here) -> PlanResult[np.ndarray]:
+        narrow, close = drive_margins(world, own, start, goal, margin, narrow_margin, moved=goal_here)
+        with world.keeping(own, narrow, close):
+            return plan(world, own, start, goal_here, threading.Event(), settings)
+
+    result = planned(goal)
+    if result.path is None:
+        roomier, how = roomier_goal(world, own, goal, margin)
+        if how:
+            again = planned(roomier)
+            # The checks as followed of both searches.
+            for key in ("simulate_s", "check_s", "refused"):
+                again.follow[key] = result.follow.get(key, type(again.follow[key])()) + again.follow[key]
+            if again.path is not None:
+                again.moved = how
+                return again
+            result.follow = again.follow
+    return result

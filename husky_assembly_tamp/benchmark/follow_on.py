@@ -34,11 +34,11 @@ from husky_assembly_tamp.motion_planner.plan_margins import PLAN_MARGIN, ArmPlan
 #: room for about 1.5 deg.
 OWN_PARTS_ROOM = PLAN_MARGIN
 #: How far the arms' links keep from the floor and from what stands (ground, built bars and their joints) along the
-#: insert and the retreat, metres. B20's carry ended with a forearm 32.5 mm over the floor before a 30 mm insert
-#: down, 3.6 mm left as planned, and failed with the base 12 mm low. A base 15 mm low takes up to 15 mm; the rest
-#: is for its turn. Not more: Rhino's own postures keep as little as 21.9 mm (B43), and none of them is refused.
+#: insert and the retreat, metres: the arm plan margin. B20's carry ended with a forearm 32.5 mm over the floor
+#: before a 30 mm insert down, 3.6 mm left as planned, and failed with the base 12 mm low. Not more: Rhino's own
+#: posture for B56 keeps 11.6 mm (a forearm from B52 in the retreat), and none of them is to be refused.
 #: ! The tools are not asked about: at Rhino's postures they pass 2.4 mm from the mate's joint.
-LINK_ROOM = 0.02
+LINK_ROOM = PLAN_MARGIN
 #: Up to where the arm links' room is measured, metres: an end's room is told up to this (`FollowOn.room_at`).
 ROOM_REACH = 0.10
 

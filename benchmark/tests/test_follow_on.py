@@ -73,17 +73,17 @@ class Moves:
 def test_an_end_is_taken_when_the_robots_own_parts_keep_a_centimetre_on_the_insert_and_the_retreat(monkeypatch):
     moves = Moves(monkeypatch)
     # A tool a millimetre from its own arm, or the held bar near the robot, is not what is asked about.
-    # The robot's own parts 12 mm apart and an arm link 21.9 mm from a built bar (Rhino's B43) are room enough.
+    # The robot's own parts 12 mm apart and an arm link 11.6 mm from a built bar (Rhino's B56) are room enough.
     moves.least["insert"] = {"self": {"mm": 12.0, "pair": ["a", "b"], "row": 0},
                              "link": {"mm": 45.0, "pair": ["a", "bar"], "row": 0}}
-    moves.least["retreat"] = {"link": {"mm": 21.9, "pair": ["a", "bar"], "row": 0}}
+    moves.least["retreat"] = {"link": {"mm": 11.6, "pair": ["a", "bar"], "row": 0}}
     assert moves.follow(END) == ""
     # The end's room is the least its arm links keep along the two moves.
     assert moves.follow.keyframes == [{"end": END, "insert": [1.2] * 12, "retreat": [2.2] * 12,
-                                       "room_m": pytest.approx(0.0219)}]
-    assert moves.follow.room_at(END) == pytest.approx(0.0219) and moves.follow.room_at([0.2] * 12) is None
+                                       "room_m": pytest.approx(0.0116)}]
+    assert moves.follow.room_at(END) == pytest.approx(0.0116) and moves.follow.room_at([0.2] * 12) is None
     # Each move is measured at all its waypoints, up to where room is told.
-    assert (follow_on.OWN_PARTS_ROOM, follow_on.LINK_ROOM, follow_on.ROOM_REACH) == (0.01, 0.02, 0.10)
+    assert (follow_on.OWN_PARTS_ROOM, follow_on.LINK_ROOM, follow_on.ROOM_REACH) == (0.01, 0.01, 0.10)
     assert moves.measured == [("insert", pytest.approx([1.0, 1.1, 1.2]), 0.10),
                               ("retreat", pytest.approx([2.0, 2.1, 2.2]), 0.10)]
     # ! The world is placed at the move's start again before it is measured.
@@ -108,11 +108,11 @@ def test_an_end_whose_retreat_brings_the_robots_own_parts_closer_is_refused(monk
     assert moves.follow.keyframes == []
 
 
-def test_an_end_whose_insert_brings_an_arm_link_within_two_centimetres_of_the_floor_is_refused(monkeypatch):
+def test_an_end_whose_insert_brings_an_arm_link_within_the_plan_margin_of_the_floor_is_refused(monkeypatch):
     """B20 on 8 Dec: a forearm 32.5 mm over the floor, a 30 mm insert down, and the base 12 mm low in the lab."""
     moves = Moves(monkeypatch)
     moves.least["insert"] = {"link": {"mm": 3.6, "pair": ["ground/WG0", "robot/left_ur_arm_forearm_link"], "row": 6}}
-    assert moves.follow(END) == ("insert: an arm link keeps only 3.6 mm of 20 mm (ground/WG0 - "
+    assert moves.follow(END) == ("insert: an arm link keeps only 3.6 mm of 10 mm (ground/WG0 - "
                                  "robot/left_ur_arm_forearm_link, after waypoint 6 of 3)")
     assert moves.follow.keyframes == [] and moves.follow.room_at(END) is None
     # With room for the links, more than the reach is told as the reach.

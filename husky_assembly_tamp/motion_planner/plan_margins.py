@@ -177,7 +177,8 @@ def arm_plan_margins(*ends: Sequence[float], floor: Callable[[str], bool] = is_f
 
 
 def least_distances(rules: ArmPlanMargins, path: Sequence[Sequence[float]], step_rad: float = 0.005,
-                    reach: float = 0.06) -> Dict[str, Dict[str, Any]]:
+                    reach: float = 0.06,
+                    pair_class: Optional[Callable[[str, str], str]] = None) -> Dict[str, Dict[str, Any]]:
     """The least distance of each class of pairs along a path, measured at its rows and between them.
 
     Args:
@@ -185,6 +186,7 @@ def least_distances(rules: ArmPlanMargins, path: Sequence[Sequence[float]], step
         path (Sequence[Sequence[float]]): the rows, joints in the order of ``rules.names``.
         step_rad (float): the largest joint step between two measured postures, radians.
         reach (float): pairs are measured up to this, metres.
+        pair_class (Optional[Callable[[str, str], str]]): names a pair's class in place of ``rules.pair_class``.
 
     Returns:
         Dict[str, Dict[str, Any]]: per class with a pair within ``reach`` (``PAIR_CLASSES``): ``mm``, ``pair``
@@ -197,7 +199,7 @@ def least_distances(rules: ArmPlanMargins, path: Sequence[Sequence[float]], step
 
     def see(conf: Sequence[float], row: int) -> None:
         for pair, distance in wide.distances(conf).items():
-            name = rules.pair_class(*pair)
+            name = (pair_class or rules.pair_class)(*pair)
             if name not in least or 1e3 * distance < least[name]["mm"]:
                 least[name] = {"mm": 1e3 * float(distance), "pair": sorted(pair), "row": row}
 

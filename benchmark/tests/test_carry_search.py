@@ -252,6 +252,8 @@ class Carry:
         self.seeds_file = None
         self.room = {}  # label -> its room at the goal, metres; ``ROOM_ENOUGH_M`` when not given
         self.near, self.margins = {}, []
+        # Labels of the loading postures the arms' travel to load does not reach; None: nobody is asked.
+        self.unreachable = None
         # Per search, the goal posture it went to; only_goal: the one goal posture searches connect to (None: any).
         self.goals_searched, self.only_goal = [], None
         # Index of a goal posture -> the room the follow-on check found for its insert and retreat (``room_at``),
@@ -404,6 +406,14 @@ class Carry:
         self.refused.append({"reason": "no path found in 12 s", "timed_out": True})
         return "no path found in 12 s"
 
+    def reach(self, conf) -> str:
+        """The arms' travel to a loading posture (``reach_accept``)."""
+        label = self.label_of(conf)
+        self.asked.append(("reach", label))
+        self.now += 7.0
+        refused = label in self.unreachable
+        return "travel to load from home: no path in 2 tries of 30 s (birrt_failed)" if refused else ""
+
     def summary(self, conf) -> dict:
         return {"direct": False, "length_m": self.drive_length.get(self.label_of(conf), 1.0)}
 
@@ -413,7 +423,8 @@ class Carry:
         return carry_search.plan_carry(
             self.planner, "state", active_bar_id="bar", goal_ee_frames={}, home_conf=np.zeros(12),
             loading_poses=[{"carry": carry, "tier": "listed"} for carry in CLASSES + ("horizontal",)],
-            goal_accept=self.follow_on(), start_accept=self, **options)
+            goal_accept=self.follow_on(), start_accept=self,
+            reach_accept=None if self.unreachable is None else self.reach, **options)
 
 
 def test_the_drive_in_is_asked_first_and_the_first_pair_whose_path_ends_are_taken_is_the_carry(monkeypatch):
@@ -1206,19 +1217,19 @@ def test_with_margins_each_search_keeps_them_clamped_where_its_own_ends_are_clos
     built, own = frozenset(("bar", "built")), frozenset(("tool", WRIST))
     assert by_label["a"]["margin"] == by_label["b"]["margin"] == 0.01
     assert by_label["a"]["pair_margins"] == {built: pytest.approx(0.002), own: 0.0}
-    # "b" is clamped by the goal posture only, and a tool keeps its 1.5 mm from its own wrist_1.
-    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0015}
+    # "b" is clamped by the goal posture only, and a tool keeps its half millimetre from its own arm.
+    assert by_label["b"]["pair_margins"] == {built: pytest.approx(0.0035), own: 0.0005}
     keeps = info["carry_search"]["keeps"]
-    assert [keeps[key] for key in ("plan_mm", "floor_mm", "own_arm_mm", "wrist_1_mm")] == [10.0, 50.0, 0.5, 1.5]
+    assert [keeps[key] for key in ("plan_mm", "floor_mm", "own_arm_mm")] == [10.0, 50.0, 0.5] and len(keeps) == 6
     assert keeps == {**info["carry_search"]["margins"], "start_clamps": 2, "least_mm": {
         "self": {"mm": 12.0, "pair": ["robot/a", "robot/b"], "row": 1}}, "clamps": [
-        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 1.5, "own_arm": True},
+        {"pair": sorted((WRIST, "tool")), "kept_mm": 0.0, "usual_mm": 0.5, "own_arm": True},
         {"pair": ["bar", "built"], "kept_mm": pytest.approx(2.0), "usual_mm": 10.0, "own_arm": False}]}
     assert "margins_s" in info["carry_search"]["timings"]
     said = "\n".join(lines)
     assert "goal posture 0: closer than the margins for bar - built 3.5 mm (usual 10)" in said
     assert "listed: 1 of 2 loading posture(s) keep the margins; closer for: " in said
-    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 1.5), bar - built 2 mm (usual 10)" in said
+    assert "but only robot/left_ur_arm_wrist_1_link - tool 0 mm (usual 0.5), bar - built 2 mm (usual 10)" in said
 
 
 def test_with_margins_ends_that_keep_them_are_asked_about_and_searched_first(monkeypatch):
@@ -1252,3 +1263,36 @@ def test_a_goal_tree_is_grown_on_only_by_a_search_whose_pairs_keep_no_more(monke
     assert carry_search._covers(stricter, looser) and not carry_search._covers(looser, stricter)
     assert carry_search._covers(None, None) and carry_search._covers(looser, None)
     assert not carry_search._covers(None, looser)
+
+
+def test_the_travel_to_load_is_asked_about_a_found_paths_loading_posture_only_and_a_refusal_lets_the_search_go_on(
+        monkeypatch):
+    carry = Carry(monkeypatch, {"listed": [start("far"), start("near", pose=1, conf=POSTURE - 0.2)]})
+    carry.connects, carry.unreachable = {"far": 3.0, "near": 3.0}, {"far"}
+    lines = []
+    confs, info = carry.plan(log=lines.append)
+    # Asked once a path's two ends are taken, not for every posture offered; the refused posture's pairs go.
+    assert confs is not None and info["carry_search"]["start"]["label"] == "near"
+    assert [entry for entry in carry.asked if entry[0] == "reach"] == [("reach", "far"), ("reach", "near")]
+    assert carry.asked.index(("reach", "far")) > carry.asked.index(("goal", "far"))
+    tried = info["carry_search"]["classes"]["horizontal/vertical/back"]
+    assert [entry["label"] for entry in tried["reach_rejected"]] == ["far"] and tried["routes_found"] == 2
+    assert info["carry_search"]["timings"]["reach_s"] == pytest.approx(14.0)
+    assert any(line.startswith("[carry] loading posture far refused: travel to load from home: no path")
+               for line in lines)
+    # A path whose end the follow-on check refuses is not asked about.
+    carry = Carry(monkeypatch)
+    carry.connects, carry.refuse_goal, carry.unreachable = {"a": 3.0, "b": 3.0}, {0}, set()
+    assert carry.plan()[0] is None and not any(entry[0] == "reach" for entry in carry.asked)
+
+
+def test_when_the_travel_reaches_no_found_loading_posture_the_failure_says_so(monkeypatch):
+    carry = Carry(monkeypatch)
+    carry.connects, carry.unreachable = {"a": 3.0, "b": 3.0}, {"a", "b"}
+    confs, info = carry.plan()
+    assert confs is None and info["failure_reason"] == "carry_loading_not_reachable"
+    assert [entry["label"] for entry in info["carry_search"]["reach_rejected"]] == ["a", "b"]
+    assert ("2 path(s) found, none kept: 2 loading posture(s) the arms' travel to load does not reach (travel to "
+            "load from home: no path in 2 tries of 30 s (birrt_failed))") in info["carry_search"]["why"]
+    # A posture asked about once is not searched from again.
+    assert sorted(label for label, _ in carry.searched) == ["a", "b"]

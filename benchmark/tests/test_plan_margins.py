@@ -49,16 +49,16 @@ def test_the_numbers_are_the_monitors():
     assert (plan_margins.OWN_ARM_MARGIN, plan_margins.RESOLUTION) == (0.0005, 0.0005)
 
 
-def test_a_tool_keeps_more_from_its_own_wrist_1_than_it_has_in_the_band_where_it_passes_it():
-    """Cindy's tools pass their wrist_1 at 0.91 mm (left) and 1.13 mm (right) at best in wrist_3's band: a path that
-    keeps the margin cannot turn wrist_3 through it, as the monitor's way home cannot at its 1.5 mm."""
-    assert plan_margins.WRIST_1_MARGIN == 0.0015 > 0.00113
+def test_a_tool_keeps_the_same_half_millimetre_from_every_link_of_its_own_arm():
+    """Only that arm's joints set how far a tool is from its links, so one small margin does for all of them: a path
+    may turn wrist_3 through the band where Cindy's tools pass their wrist_1 at 0.91 mm (left) and 1.13 mm (right)."""
+    assert plan_margins.OWN_ARM_MARGIN == 0.0005 < 0.00091 and not hasattr(plan_margins, "WRIST_1_MARGIN")
     rules = ArmPlanMargins(world(lambda conf: {}), ["j"])
-    assert rules.usual(TOOL_L, WRIST_L) == rules.usual(WRIST_R, TOOL_R) == 0.0015
-    assert rules.unclamped()["pair_margins"][frozenset((TOOL_R, WRIST_R))] == 0.0015
-    # A loading and a goal posture 1.6 mm and 2 mm from the band's side clamp nothing: the band stays shut.
+    assert rules.usual(TOOL_L, WRIST_L) == rules.usual(WRIST_R, TOOL_R) == rules.usual(TOOL_L, WRIST_3_L) == 0.0005
+    assert set(rules.own_arm.values()) == {0.0005}
+    # A loading and a goal posture 1.6 mm and 2 mm from a wrist_1 clamp nothing.
     margins, clamps = rules.clamped({frozenset((TOOL_L, WRIST_L)): 0.0016}, {frozenset((TOOL_L, WRIST_L)): 0.002})
-    assert clamps == [] and margins["pair_margins"][frozenset((TOOL_L, WRIST_L))] == 0.0015
+    assert clamps == [] and margins["pair_margins"][frozenset((TOOL_L, WRIST_L))] == 0.0005
     # The other arm's wrist_1 is a pair like any other.
     assert rules.usual(TOOL_L, WRIST_R) == 0.01 and rules.pair_class(TOOL_L, WRIST_L) == "tool_own_arm"
 
@@ -79,7 +79,7 @@ def test_a_pair_keeps_one_centimetre_the_floor_five_and_a_tool_half_a_millimetre
 
 def test_a_pair_closer_at_an_end_keeps_a_little_less_than_it_has_there_rounded_down():
     ends = {"start": {(BAR, FLOOR): 0.048, (WRIST_L, WRIST_R): 0.0017, (TOOL_L, WRIST_L): 0.0011,
-                      (TOOL_L, WRIST_3_L): 0.0011},
+                      (TOOL_L, WRIST_3_L): 0.0004},
             "goal": {(BAR, BUILT): 0.0, (WRIST_L, WRIST_R): 0.0042, (TOOL_R, WRIST_R): 0.0003, (BAR, OTHER): 0.02}}
     rules = ArmPlanMargins(world(lambda conf: ends[conf]), ["j"])
     margins, clamps = rules.clamped(rules.distances("start"), rules.distances("goal"))
@@ -88,15 +88,15 @@ def test_a_pair_closer_at_an_end_keeps_a_little_less_than_it_has_there_rounded_d
     assert kept == {tuple(sorted((BAR, FLOOR))): (pytest.approx(47.5), 50.0, False),
                     tuple(sorted((WRIST_L, WRIST_R))): (pytest.approx(1.5), 10.0, False),
                     tuple(sorted((BAR, BUILT))): (0.0, 10.0, False),
-                    # A tool is clamped against its own arm only when closer than usual: wrist_3 at 1.1 mm is not.
-                    tuple(sorted((TOOL_L, WRIST_L))): (pytest.approx(1.0), 1.5, True),
-                    tuple(sorted((TOOL_R, WRIST_R))): (0.0, 1.5, True)}
+                    # A tool is clamped against its own arm only when closer than usual: wrist_1 at 1.1 mm is not.
+                    tuple(sorted((TOOL_L, WRIST_3_L))): (0.0, 0.5, True),
+                    tuple(sorted((TOOL_R, WRIST_R))): (0.0, 0.5, True)}
     assert [clamp["kept_mm"] for clamp in clamps] == sorted(clamp["kept_mm"] for clamp in clamps)
     pairs = margins["pair_margins"]
     assert margins["margin"] == 0.01 and pairs[frozenset((BAR, FLOOR))] == pytest.approx(0.0475)
     assert pairs[frozenset((WRIST_L, WRIST_R))] == pytest.approx(0.0015) and pairs[frozenset((BAR, BUILT))] == 0.0
-    assert pairs[frozenset((TOOL_L, WRIST_L))] == pytest.approx(0.001) and pairs[frozenset((TOOL_R, WRIST_R))] == 0.0
-    assert pairs[frozenset((TOOL_L, WRIST_3_L))] == 0.0005
+    assert pairs[frozenset((TOOL_L, WRIST_L))] == 0.0005 and pairs[frozenset((TOOL_R, WRIST_R))] == 0.0
+    assert pairs[frozenset((TOOL_L, WRIST_3_L))] == 0.0
     # Pairs with the floor nobody is close to keep their five centimetres.
     assert pairs[frozenset((FLOOR, WRIST_L))] == 0.05
     assert plan_margins.clamp_margin(0.002) == pytest.approx(0.0015) and plan_margins.clamp_margin(0.0004) == 0.0

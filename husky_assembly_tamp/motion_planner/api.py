@@ -53,7 +53,13 @@ from compas_robots.model import Joint
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 # * This package — shared ssik helpers (backend switch, branch enumeration), the IK solution labels.
 from husky_assembly_tamp.motion_planner import ik_labels, ssik_ik
-from husky_assembly_tamp.motion_planner.cancel import CANCELLED, answers_cancelled, check as check_cancel, stopping
+from husky_assembly_tamp.motion_planner.cancel import (
+    CANCELLED,
+    PlanningCancelled,
+    answers_cancelled,
+    check as check_cancel,
+    stopping,
+)
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.floor import floor_added
 
@@ -1025,7 +1031,6 @@ def _joint_trajectory_from_path_12(path_12, joint_names_12) -> JointTrajectory:
 # ---------------------------------------------------------------------------
 
 
-@answers_cancelled
 def plan_free_dual_arm(
     planner,
     start_state: RobotCellState,
@@ -1059,7 +1064,8 @@ def plan_free_dual_arm(
     nothing.
 
     ``abort`` (optional), set from another thread, ends the plan within one
-    collision check: ``failure_reason`` is then ``cancelled`` (``cancel.py``).
+    collision check: ``failure_reason`` is then ``cancelled`` (``cancel.py``),
+    the rest of the info kept.
 
     Returns ``(path, info)`` where ``path`` is a list of 12-vec numpy
     arrays, or ``None`` on failure (``info['failure_reason']`` populated).
@@ -1090,38 +1096,43 @@ def plan_free_dual_arm(
         "search_margins": search_margins is not None,
     }
 
-    raw_path = None
-    with pp.WorldSaver():
-        pp.set_joint_positions(robot_puid, arm_joints, start_conf)
-        if not pp.check_initial_end(start_conf, goal_conf_arr, collision_fn, diagnosis=debug):
-            info["failure_reason"] = "start_or_goal_in_collision"
-            return None, info
-        raw_path = pp.solve_motion_plan(
-            start_conf,
-            goal_conf_arr,
-            distance_fn,
-            sample_fn,
-            extend_fn,
-            collision_fn,
-            algorithm="birrt",
-            max_time=max_time,
-            max_iterations=int(max_iterations),
-            smooth=int(smooth_iterations),
-            diagnosis=debug,
-            coarse_waypoints=False,
-            draw_fn=draw_fn,
-        )
-
-    if raw_path is None:
-        info["failure_reason"] = "birrt_failed"
-        return None, info
-    path = [np.asarray(q, dtype=float) for q in raw_path]
-    if verify_step:
-        for first, second in zip(path, path[1:]):
-            steps = max(1, int(np.ceil(np.abs(second - first).max() / float(verify_step))))
-            if any(collision_fn(first + (second - first) * step / steps) for step in range(1, steps)):
-                info["failure_reason"] = "path_fails_fine_check"
+    try:
+        with pp.WorldSaver():
+            pp.set_joint_positions(robot_puid, arm_joints, start_conf)
+            if not pp.check_initial_end(start_conf, goal_conf_arr, collision_fn, diagnosis=debug):
+                info["failure_reason"] = "start_or_goal_in_collision"
                 return None, info
+            raw_path = pp.solve_motion_plan(
+                start_conf,
+                goal_conf_arr,
+                distance_fn,
+                sample_fn,
+                extend_fn,
+                collision_fn,
+                algorithm="birrt",
+                max_time=max_time,
+                max_iterations=int(max_iterations),
+                smooth=int(smooth_iterations),
+                diagnosis=debug,
+                coarse_waypoints=False,
+                draw_fn=draw_fn,
+            )
+
+        if raw_path is None:
+            info["failure_reason"] = "birrt_failed"
+            return None, info
+        path = [np.asarray(q, dtype=float) for q in raw_path]
+        if verify_step:
+            for first, second in zip(path, path[1:]):
+                steps = max(1, int(np.ceil(np.abs(second - first).max() / float(verify_step))))
+                if any(collision_fn(first + (second - first) * step / steps) for step in range(1, steps)):
+                    info["failure_reason"] = "path_fails_fine_check"
+                    return None, info
+    except PlanningCancelled:
+        # * As `answers_cancelled` answers, the plan's settings kept in its info.
+        planner.set_robot_cell_state(start_state)
+        info["failure_reason"] = CANCELLED
+        return None, info
     return path, info
 
 

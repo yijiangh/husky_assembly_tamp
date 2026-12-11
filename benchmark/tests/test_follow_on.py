@@ -83,7 +83,7 @@ def test_an_end_is_taken_when_the_robots_own_parts_keep_a_centimetre_on_the_inse
                                        "room_m": pytest.approx(0.0116)}]
     assert moves.follow.room_at(END) == pytest.approx(0.0116) and moves.follow.room_at([0.2] * 12) is None
     # Each move is measured at all its waypoints, up to where room is told.
-    assert (follow_on.OWN_PARTS_ROOM, follow_on.LINK_ROOM, follow_on.ROOM_REACH) == (0.01, 0.01, 0.10)
+    assert (follow_on.PLAN_MARGIN, follow_on.ROOM_REACH) == (0.01, 0.10)
     assert moves.measured == [("insert", pytest.approx([1.0, 1.1, 1.2]), 0.10),
                               ("retreat", pytest.approx([2.0, 2.1, 2.2]), 0.10)]
     # ! The world is placed at the move's start again before it is measured.

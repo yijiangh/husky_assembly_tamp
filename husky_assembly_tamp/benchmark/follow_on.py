@@ -3,8 +3,8 @@
 A carry planned to the goal flange poses may end in another arm posture than the authored one (another IK branch,
 or a joint a whole turn away). The insert and the retreat after it then need joints of their own: `FollowOn` plans
 both as straight moves from that posture, in their own scenes, and keeps the joints they end in. Both must also
-keep the robot's own parts `OWN_PARTS_ROOM` apart, and its arm links `LINK_ROOM` from the floor and from what
-stands: live the base stands a little off, and the arms bend to make up.
+keep the robot's own parts the arm plan margin (`PLAN_MARGIN`) apart, and its arm links that far from the floor and
+from what stands: live the base stands a little off, and the arms bend to make up.
 """
 from __future__ import annotations
 
@@ -28,17 +28,6 @@ from husky_assembly_tamp.motion_planner.floor import ARM_LINK_MARK, floor_added
 from husky_assembly_tamp.motion_planner.holding_prm.sampling import _PlacedWorld
 from husky_assembly_tamp.motion_planner.plan_margins import PLAN_MARGIN, ArmPlanMargins, least_distances
 
-#: How far the robot's own links and tools keep from each other along the insert and the retreat, metres: the arm
-#: plan margin; two links of one arm are left out. An insert that passes with less fails once the base stands off
-#: its planned pose: B39's lost 3.3 mm between an upper arm and the bulkhead per 0.5 deg of base yaw, so this is
-#: room for about 1.5 deg.
-OWN_PARTS_ROOM = PLAN_MARGIN
-#: How far the arms' links keep from the floor and from what stands (ground, built bars and their joints) along the
-#: insert and the retreat, metres: the arm plan margin. B20's carry ended with a forearm 32.5 mm over the floor
-#: before a 30 mm insert down, 3.6 mm left as planned, and failed with the base 12 mm low. Not more: Rhino's own
-#: posture for B56 keeps 11.6 mm (a forearm from B52 in the retreat), and none of them is to be refused.
-#: ! The tools are not asked about: at Rhino's postures they pass 2.4 mm from the mate's joint.
-LINK_ROOM = PLAN_MARGIN
 #: Up to where the arm links' room is measured, metres: an end's room is told up to this (`FollowOn.room_at`).
 ROOM_REACH = 0.10
 
@@ -135,10 +124,11 @@ class FollowOn:
         """Where a planned straight move leaves too little room, in words ("" when it leaves enough), and the least
         room of the arms' links to the floor and to what stands along it, metres, at most `ROOM_REACH`.
 
-        Too little is the robot's own parts closer than `OWN_PARTS_ROOM`, or an arm link closer than `LINK_ROOM` to
-        the floor or to a standing body that is not the carried bar's own (`_asked`). A tool against its own arm
-        is not asked about (it sits closer in most postures), nor are the tools against what stands, nor other
-        robots.
+        Too little is less than `PLAN_MARGIN` between the robot's own parts (B39's insert lost 3.3 mm to the
+        bulkhead per 0.5 deg of base yaw), or between an arm link and the floor or a standing body that is not the
+        carried bar's own (`_asked`); not more, as Rhino's own posture for B56 keeps 11.6 mm. A tool against its
+        own arm is not asked about (it sits closer in most postures), nor are the tools against what stands (2.4 mm
+        from the mate's joint at Rhino's postures), nor other robots.
 
         Args:
             planner: The lent planner the move was planned with.
@@ -153,16 +143,16 @@ class FollowOn:
             least = least_distances(rules, rows, reach=ROOM_REACH,
                                     pair_class=lambda first, second: self._asked(rules, first, second))
         room = min(ROOM_REACH, 1e-3 * least["link"]["mm"]) if "link" in least else ROOM_REACH
-        for name, wanted, what in (("self", OWN_PARTS_ROOM, "the robot's own parts keep"),
-                                   ("link", LINK_ROOM, "an arm link keeps")):
+        for name, what in (("self", "the robot's own parts keep"), ("link", "an arm link keeps")):
             closest = least.get(name)
-            if closest is not None and 1e-3 * closest["mm"] < wanted:
-                return (f"{what} only {closest['mm']:.1f} mm of {1e3 * wanted:g} mm "
+            if closest is not None and 1e-3 * closest["mm"] < PLAN_MARGIN:
+                return (f"{what} only {closest['mm']:.1f} mm of {1e3 * PLAN_MARGIN:g} mm "
                         f"({' - '.join(closest['pair'])}, after waypoint {closest['row']} of {len(rows)})"), room
         return "", room
 
     def __call__(self, conf12: Sequence[float]) -> str:
-        """Whether the insert and the retreat can be planned from these joints, the robot's own parts kept apart.
+        """Whether the insert and the retreat can be planned from these joints, keeping the robot's own parts apart
+        and its arm links off the floor and what stands (`_too_close`).
 
         Args:
             conf12: The carry's end posture, twelve joints.

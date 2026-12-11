@@ -15,10 +15,10 @@ The search needs both ends given, on the same IK solutions. :func:`plan_carry` f
    authored goal posture (``goal_reference``, Rhino's), to a goal posture with more room for the insert and the
    retreat (``goal_accept.room_at``), not turning a shoulder pan by more than ``PAN_SWING``, a straight drive in,
    both ends with room to the joint limits, with ``margins`` ends that keep them themselves, more room at the goal
-   base, the bar's midpoint nearer the base, the shorter drive, the nearer in joint space. A class's poses are
-   asked about in the order of their best pair. The authored goal posture's pairs are searched first, class by
-   class in the wanted order, with ``AUTHORED_SHARE`` of each class's time; only when none gives a carry do the
-   classes get their turns with their other pairs.
+   base, the bar's midpoint less far ahead of the base, the shorter drive, the nearer in joint space. A class's
+   poses are asked about in the order of their best pair. The authored goal posture's pairs are searched first,
+   class by class in the wanted order, with ``AUTHORED_SHARE`` of each class's time; only when none gives a carry
+   do the classes get their turns with their other pairs.
 4. The next class gets its turn only when a class has no drive in or no carry: no posture on a goal posture's IK
    solutions, no path found in its share of the time, or the end refused (``goal_accept``: can the insert and
    the retreat follow?). An end refused on its own whole turns takes its goal posture out on any; from then on
@@ -704,8 +704,8 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
     def rank(pair: Dict[str, Any]) -> tuple:
         """A pair's rank, the best first: to the authored goal posture, to a goal posture with more room for the
         insert and the retreat, not swinging a shoulder pan, a straight drive in (once the drive in took its
-        pose), room to the joint limits, ends that keep the margins, more room at the goal base, the bar nearer
-        the base, the shorter drive, the nearer in joint space."""
+        pose), room to the joint limits, ends that keep the margins, more room at the goal base, the bar less far
+        ahead of the base, the shorter drive, the nearer in joint space."""
         direct, length = pair.get("ease", (False, 0.0))
         return (not pair["authored"], -goal_room.get(pair["goal_posture"], 0.0), pair["swings"], direct,
                 pair["cramped"], pair["short"], pair["room_rank"], pair["reach"], length, pair["joint_distance"])
@@ -794,8 +794,9 @@ def _plan_carry(planner, state, active_bar_id, goal_ee_frames, loading_poses, ho
             pair["authored"] = pair["goal_posture"] == authored
             # A pair that swings a shoulder pan most of a half turn comes after the others to as good a goal posture.
             pair["swings"] = pair["pan_travel"] > PAN_SWING
-            # The bar nearer the base first, by its midpoint's forward reach in whole centimetres: far out in
-            # front the robot is close to tipping, and the base turns faster than commanded.
+            # The bar less far ahead of the base first, by its midpoint's forward reach in whole centimetres, signed
+            # (behind the base comes before in front): far out in front the robot is close to tipping, and the base
+            # turns faster than commanded.
             pair["reach"] = round(float(pair["start"]["midpoint"][0]), 2)
             # More room first, in whole centimetres, up to enough.
             pair["room_rank"] = -round(min(pair["start"]["room_m"], ROOM_ENOUGH_M), 2)

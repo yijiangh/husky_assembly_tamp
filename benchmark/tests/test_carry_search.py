@@ -1004,7 +1004,7 @@ def test_a_goal_posture_the_follow_on_refuses_when_asked_for_its_room_is_not_sea
     assert info["carry_search"]["goal"]["room_m"] == {"0": 0.03}
 
 
-def test_of_loading_poses_that_rank_the_same_the_one_with_the_bar_nearer_the_base_comes_first(monkeypatch):
+def test_of_loading_poses_that_rank_the_same_the_one_with_the_bar_less_far_ahead_comes_first(monkeypatch):
     """B20 on 8 Dec, carried 0.65 m ahead of the base, was on the edge of tipping forward; 0.45 m did as well."""
     far, near = start("far"), start("near", pose=1)
     far["midpoint"], near["midpoint"] = [0.65, 0.0, 1.0], [0.45, 0.0, 1.0]

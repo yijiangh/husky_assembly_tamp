@@ -453,6 +453,31 @@ def test_a_plan_cancelled_during_the_search_or_between_two_steps_answers_cancell
     assert confs is None and info["failure_reason"] == "cancelled" and not rounded
 
 
+def free_plan(monkeypatch, wiring: Wiring, abort: threading.Event, **options):
+    """``plan_free_dual_arm`` from ``wiring``'s start to its picked joints, its search a stand-in that checks the
+    start five times and finds the straight line."""
+    for name in ("set_joint_positions", "get_sample_fn", "get_distance_fn", "get_extend_fn"):
+        monkeypatch.setattr(pp, name, lambda *args, **kwargs: None)
+    monkeypatch.setattr(pp, "solve_motion_plan", lambda start, goal, distance_fn, sample_fn, extend_fn, collision_fn,
+                        **kwargs: [collision_fn(start) for _ in range(5)] and [start, goal])
+    return api.plan_free_dual_arm(wiring.planner, wiring.state, wiring.picked, abort=abort, **options)
+
+
+def test_a_free_plan_cancelled_during_its_search_answers_cancelled_and_keeps_its_settings(monkeypatch):
+    wiring = Wiring(monkeypatch)
+    abort = threading.Event()
+    # The start and the goal are checked first, then the search sets the flag in its first check.
+    ran = cancelling_checks(monkeypatch, abort, at=3)
+    path, info = free_plan(monkeypatch, wiring, abort, max_time=7.0, joint_resolution=0.02)
+    assert path is None and info["failure_reason"] == "cancelled"
+    assert (info["max_time"], info["joint_resolution"], info["search_margins"]) == (7.0, 0.02, False)
+    assert len(ran) == 3 and not any(ran)
+    # Not cancelled: the path.
+    cancelling_checks(monkeypatch, threading.Event(), at=0)
+    path, info = free_plan(monkeypatch, wiring, threading.Event())
+    assert path is not None and "failure_reason" not in info
+
+
 def test_each_step_after_the_search_says_that_it_starts(monkeypatch):
     wiring = Wiring(monkeypatch)
     wiring.smoothed = path_between(wiring.start, wiring.picked, rows=3)

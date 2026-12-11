@@ -10,7 +10,8 @@
 # * - `_plan_one`: without `Settings.follower` (marked "Geometry only") one turning centre and no swing, and `hits`
 # *   checks the poses of the turning centre's path instead of `follow.driven`; `follows` checks the returned
 # *   waypoints first, then simulates the follower (`follow.simulated`); `found` returns the waypoints as an array
-# *   (`_points`) with the traces; `tried` and `found` draw no traces; a failure's reason is its full story.
+# *   (`_points`) with the traces; `tried` and `found` draw no traces, `touched` draws nothing (no
+# *   `PlanningWorld.touch`); a failure's reason is its full story.
 # * Added at the end: `_points`, `drive_margins`, `roomier_goal` (from the monitor's `search.py`), `plan_drive`.
 # * Added: `Settings.one_way_no` and EXHAUSTED (off by default: `plan` then searches both ways as the monitor does).
 """
@@ -435,11 +436,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         touched([(failure[0], failure[3])] if failure[3] is not None else [])
 
     def touched(where) -> None:
-        """Draw the points the robot touches, at (pose, clearance) each; only with debug on, as it costs checks."""
-        # ? Never reached: `Debug` is always off here, and `PlanningWorld.touch` is not copied.
-        if debug.on:
-            touches = (world.touch(own, pose, clearance) for pose, clearance in where)
-            debug.points(TOUCHES[0], [point[:2] for _, point in filter(None, touches)], TOUCHES[1])
+        """Draw the points the robot touches; nothing here, as `Debug` is never on."""
 
     def room(pose) -> str:
         """How much room the robot has at `pose`: centimetres to the nearest thing and what it is, as text."""

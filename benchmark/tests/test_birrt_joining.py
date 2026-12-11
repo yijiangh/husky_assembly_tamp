@@ -8,11 +8,13 @@ Run with::
 """
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from husky_assembly_tamp.motion_planner.cancel import PlanningCancelled, stopping
 from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
 
 IDENTITY = (0.0, 0.0, 0.0, 1.0)
@@ -299,3 +301,24 @@ def test_a_local_walk_is_a_dozen_rows_that_move_the_bars_ends_two_position_steps
                                                 core.pp.multiply(before, (end, IDENTITY))[0])) for end in ends]
             # A shift moves them a step; a turn about a point on the bar, up to 0.95 bar lengths from an end, two.
             assert max(moved) <= 2.0 * step + 1e-9
+
+
+def test_a_search_whose_abort_flag_is_set_ends_at_its_next_check_or_step(monkeypatch):
+    start, goal = joints_of(START, -1), joints_of(GOAL, -1)
+    # Set by the search's own check number 5: no check runs after it.
+    abort, ran = threading.Event(), []
+
+    def collides(conf) -> bool:
+        ran.append(1)
+        if len(ran) == 5:
+            abort.set()
+        return False
+
+    with pytest.raises(PlanningCancelled):
+        plan(monkeypatch, start, goal, collides=stopping(collides, abort), abort=abort)
+    assert len(ran) == 5
+    # Set before a step that would check nothing: the search still ends there.
+    with pytest.raises(PlanningCancelled):
+        plan(monkeypatch, start, goal, abort=abort)
+    # Without a flag the same search finds its path.
+    assert plan(monkeypatch, start, goal, collides=collides)[1] is not None

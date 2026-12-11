@@ -30,6 +30,7 @@ missed.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from time import perf_counter
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -52,6 +53,7 @@ from compas_robots.model import Joint
 from husky_assembly_tamp.keyframe.ssik_inprocess import joint_limits
 # * This package — shared ssik helpers (backend switch, branch enumeration), the IK solution labels.
 from husky_assembly_tamp.motion_planner import ik_labels, ssik_ik
+from husky_assembly_tamp.motion_planner.cancel import CANCELLED, answers_cancelled, check as check_cancel, stopping
 from husky_assembly_tamp.motion_planner.contacts import strict_carry_state
 from husky_assembly_tamp.motion_planner.floor import floor_added
 
@@ -1023,6 +1025,7 @@ def _joint_trajectory_from_path_12(path_12, joint_names_12) -> JointTrajectory:
 # ---------------------------------------------------------------------------
 
 
+@answers_cancelled
 def plan_free_dual_arm(
     planner,
     start_state: RobotCellState,
@@ -1034,6 +1037,7 @@ def plan_free_dual_arm(
     smooth_iterations: int = 20,
     debug: bool = False,
     draw_fn=None,
+    abort: Optional[threading.Event] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """12-DOF joint-space BiRRT between ``start_state`` and ``goal_conf``.
 
@@ -1045,6 +1049,9 @@ def plan_free_dual_arm(
     search-tree visualization; see pybullet_planning's ``rrt_connect`` for its
     ``draw_fn(config, segment, *valid)`` contract. ``None`` (default) draws
     nothing.
+
+    ``abort`` (optional), set from another thread, ends the plan within one
+    collision check: ``failure_reason`` is then ``cancelled`` (``cancel.py``).
 
     Returns ``(path, info)`` where ``path`` is a list of 12-vec numpy
     arrays, or ``None`` on failure (``info['failure_reason']`` populated).
@@ -1060,7 +1067,7 @@ def plan_free_dual_arm(
     arm_joints = pp.joints_from_names(robot_puid, joint_names_12)
 
     planner.set_robot_cell_state(start_state)
-    collision_fn = _build_cfab_collision_fn(planner, start_state, joint_names_12)
+    collision_fn = stopping(_build_cfab_collision_fn(planner, start_state, joint_names_12), abort)
     resolutions = np.ones(12) * float(joint_resolution)
     sample_fn = pp.get_sample_fn(robot_puid, arm_joints)
     distance_fn = pp.get_distance_fn(robot_puid, arm_joints)
@@ -1218,6 +1225,7 @@ def _latest_dense_free(stages, collides_many, step_deg: float, explain) -> Tuple
     return kept, report
 
 
+@answers_cancelled
 def plan_constrained_dual_arm(
     planner,
     start_state: RobotCellState,
@@ -1265,8 +1273,13 @@ def plan_constrained_dual_arm(
     goal_tree: Optional[Dict[str, Any]] = None,
     search_margins: Optional[Any] = None,
     seed_path: Optional[Sequence[Sequence[float]]] = None,
+    abort: Optional[threading.Event] = None,
 ) -> Tuple[Optional[List[np.ndarray]], dict]:
     """Constrained dual-arm SE(3) RRT with a rigid bar grasp.
+
+    ``abort`` (search backend), set from another thread, ends the plan within one collision check, in the search
+    and in every step after it: ``failure_reason`` is then ``cancelled`` (``cancel.py``). The roadmap backend does
+    not look at it.
 
     ``seed_path`` (search backend, a fixed start): a carry of this bar planned earlier, twelve joints a row, from
     where the arms stand. It is solved again for where the robot stands, checked, and repaired where it fails
@@ -1491,7 +1504,7 @@ def plan_constrained_dual_arm(
         # * and neither is a refusal for the ends' IK solutions or whole turns: those reasons are kept.
         reason = str(info.get("failure_reason") or "")
         at_goal = (not reason.startswith(("prm_", "dense_check", "ends_on_different_ik_solutions",
-                                          "goal_on_other_whole_turns"))
+                                          "goal_on_other_whole_turns", CANCELLED))
                    or reason == "prm_goal_unholdable")
         if path is None and known_goal is not None and removed and at_goal:
             # Why the goal failed, when it did: is it only the mate's parts, which the state no longer lets touch?
@@ -1517,11 +1530,17 @@ def plan_constrained_dual_arm(
         DEFAULT_JOINT_CONTINUITY_THRESHOLD_RAD,
         SearchRecorder,
         get_bar_feature_points,
+        logger as search_logger,
         plan_pose_birrt,
         plan_pose_rrt,
         repair_joint_path,
     )
     from .dual_arm_task_space_rrt.smooth import smooth_dual_arm_pose_path
+
+    def step_starts(text: str) -> None:
+        """A step after the search starts: the plan ends here if cancelled, else one line in the search's log."""
+        check_cancel(abort)
+        search_logger.info(f"held plan: {text}")
 
     robot_cell = planner.client.robot_cell
     left_names, right_names = _arm_joint_names(robot_cell)
@@ -1766,10 +1785,12 @@ def plan_constrained_dual_arm(
         # * and the steps that try many rows on the way (smoothing, rounding, densifying) use the fast check.
         joint_collision_fn = search_collision_fn = None
         if enforce_collision:
-            joint_collision_fn = _build_cfab_collision_fn(
+            # * Both checks look at ``abort`` first: every loop below runs them, so each ends within one check.
+            joint_collision_fn = stopping(_build_cfab_collision_fn(
                 planner, start_state, joint_names_12,
-            )
-            search_collision_fn = _search_collision_fn(planner, start_state, joint_names_12, search_margins)
+            ), abort)
+            search_collision_fn = stopping(
+                _search_collision_fn(planner, start_state, joint_names_12, search_margins), abort)
             info["search_margins"] = search_margins is not None
             info["joint_collision_backend"] = "cfab"
             info["search_collision_backend"] = "search_check"
@@ -1847,6 +1868,7 @@ def plan_constrained_dual_arm(
             recorder=SearchRecorder() if record_search else None,
             sample_fn=sample_fn,
             goal_tree=goal_tree,
+            abort=abort,
         )
         info["profile"] = planner_profile
         info["path_poses"] = path_poses
@@ -1860,6 +1882,8 @@ def plan_constrained_dual_arm(
         if joint_collision_fn is not None and path_confs is not None:
             # * The found path, checked once more by compas_fab: the search's check is not the one the cell is
             # * judged by.
+            step_starts(f"path of {len(path_confs)} rows found ({planner_profile.get('outcome', 'searched')}); "
+                        f"final check of its rows")
             check_start = perf_counter()
             hit = next((index for index, conf in enumerate(path_confs) if joint_collision_fn(conf)), None)
             info["final_check"] = {"ok": hit is None, "n_waypoints": len(path_confs),
@@ -1916,6 +1940,7 @@ def plan_constrained_dual_arm(
         as_planned = (info.get("seed_reuse") or {}).get("outcome") == "reused"
         if enable_smoothing and path_confs is not None and not as_planned:
             smooth_profile: Dict[str, Any] = {}
+            step_starts(f"smoothing {len(path_confs)} rows")
             found, smooth_start = (path_poses, path_confs), perf_counter()
             path_poses, path_confs = smooth_dual_arm_pose_path(
                 path_poses=path_poses,
@@ -1941,12 +1966,14 @@ def plan_constrained_dual_arm(
             stages.append(("smoothed", path_poses, path_confs))
 
         if round_corners is not None and path_confs is not None and not as_planned:
+            step_starts(f"rounding the corners of {len(path_confs)} rows")
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "round_corners", found, _round_corners(
                 info, round_corners, path_poses, path_confs, post_scene, search_collision_fn, feature_points,
                 position_res, rotation_res, post_threshold), end_turns_free)
             stages.append(("rounded", path_poses, path_confs))
         if densify_step != 0.0 and path_poses is not None and path_confs is not None:
+            step_starts(f"splitting the large joint steps of {len(path_confs)} rows")
             found = (path_poses, path_confs)
             path_poses, path_confs = _unless_end_moved(info, "densify", found, _densify(
                 info, path_poses, path_confs, post_scene, search_collision_fn, post_threshold, densify_step),
@@ -1954,6 +1981,7 @@ def plan_constrained_dual_arm(
             stages.append(("densified", path_poses, path_confs))
         if dense_check_step_deg > 0.0 and search_collision_fn is not None and path_confs is not None:
             # * The dense check, as the roadmap backend's: the latest step's path that is free between its rows too.
+            step_starts(f"dense check between {len(path_confs)} rows, every {dense_check_step_deg:g} deg")
             check_start = perf_counter()
             kept, report = _latest_dense_free(stages, lambda dense: [search_collision_fn(conf) for conf in dense],
                                               dense_check_step_deg, joint_collision_fn.explain)
@@ -1993,6 +2021,7 @@ def plan_constrained_dual_arm(
             np.array_equal(row, found_row) for row, found_row in zip(path_confs, stages[0][2]))
         if joint_collision_fn is not None and path_confs is not None and len(stages) > 1 and not unchanged:
             # * The rows the steps after the search left, checked by compas_fab as the found path was.
+            step_starts(f"post check of {len(path_confs)} rows")
             check_start = perf_counter()
             hit = next((index for index, conf in enumerate(path_confs) if joint_collision_fn(conf)), None)
             info["post_check"] = {"ok": hit is None, "n_waypoints": len(path_confs),
